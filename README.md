@@ -135,8 +135,7 @@ More problems, and the performance settings:
 
 - [xemu-project/xemu](https://github.com/xemu-project/xemu) (upstream)
   and [CosmicSnow/xemu](https://github.com/CosmicSnow/xemu) (MoltenVK seed).
-- [MichaelJSr](https://github.com/MichaelJSr/xemu-macos)
-- for the base of this project
+- [MichaelJSr](https://github.com/MichaelJSr/xemu-macos)for the base of this project
 [willemabc](https://github.com/willemabc/xemu-macos): the PVIDEO
   overlay fix.
 
