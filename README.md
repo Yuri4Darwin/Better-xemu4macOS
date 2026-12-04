@@ -1,4 +1,4 @@
-# xemu-macos
+# Better-xemu4macOS
 
 A performance fork of [xemu](https://github.com/xemu-project/xemu), the
 Original Xbox emulator, tuned for Apple silicon Macs. Windows and Linux
@@ -135,10 +135,9 @@ More problems, and the performance settings:
 
 - [xemu-project/xemu](https://github.com/xemu-project/xemu) (upstream)
   and [CosmicSnow/xemu](https://github.com/CosmicSnow/xemu) (MoltenVK seed).
-- [Yuri4Darwin](https://github.com/Yuri4Darwin/Better-xemu4macOS): the
-  LLVM DSP JIT, async pipeline compiles, the upscalers and the Machine
-  tools (adapted from the xemu-modern-gui fork), among others.
-- [willemabc](https://github.com/willemabc/xemu-macos): the PVIDEO
+- [MichaelJSr](https://github.com/MichaelJSr/xemu-macos)
+- for the base of this project
+[willemabc](https://github.com/willemabc/xemu-macos): the PVIDEO
   overlay fix.
 
 ## Documentation
