@@ -151,6 +151,10 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
         hwaddr context_address =
             PG_GET_MASK(NV_PGRAPH_CHANNEL_CTX_POINTER,
                      NV_PGRAPH_CHANNEL_CTX_POINTER_INST) << 4;
+        // See https://github.com/XboxDev/nxdk/blob/fc80bac41477b51d0be72dfad02a82157e4cd98c/lib/pbkit/pbkit.c#L1281
+        const hwaddr vsh_const_offset = 0x231C;
+        const hwaddr vsh_const_size =
+            NV2A_VERTEXSHADER_CONSTANTS * 4 * sizeof(uint32_t);
 
         if (val & NV_PGRAPH_CHANNEL_CTX_TRIGGER_READ_IN) {
 #if DEBUG_NV2A
@@ -168,9 +172,47 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
             NV2A_DPRINTF("    - CTX_USER = 0x%x\n", context_user);
 
             pgraph_reg_w(pg, NV_PGRAPH_CTX_USER, context_user);
+
+            if (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D) {
+                assert(context_address + vsh_const_offset + vsh_const_size <=
+                       memory_region_size(&d->ramin));
+                const uint32_t *vsh_const_ptr =
+                    (const uint32_t *)(context_ptr + vsh_const_offset);
+                for (unsigned int i = 0; i < NV2A_VERTEXSHADER_CONSTANTS; ++i) {
+                    for (int j = 3; j >= 0; --j) {
+                        uint32_t c = ldl_le_p(vsh_const_ptr++);
+                        if (pg->vsh_constants[i][j] != c) {
+                            pg->vsh_constants[i][j] = c;
+                            pg->vsh_constants_dirty[i] = true;
+                            pgraph_mark_uniforms_dirty(pg);
+                        }
+                    }
+                }
+            }
         }
         if (val & NV_PGRAPH_CHANNEL_CTX_TRIGGER_WRITE_OUT) {
-            /* do stuff ... */
+            assert(context_address < memory_region_size(&d->ramin));
+
+            uint8_t *context_ptr = d->ramin_ptr + context_address;
+            uint32_t context_user = pgraph_reg_r(pg, NV_PGRAPH_CTX_USER);
+            stl_le_p((uint32_t *)context_ptr, context_user);
+
+            if (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D) {
+                assert(context_address + vsh_const_offset + vsh_const_size <=
+                       memory_region_size(&d->ramin));
+                uint32_t *vsh_const_ptr =
+                    (uint32_t *)(context_ptr + vsh_const_offset);
+                for (unsigned int i = 0; i < NV2A_VERTEXSHADER_CONSTANTS; ++i) {
+                    for (int j = 3; j >= 0; --j) {
+                        stl_le_p(vsh_const_ptr++, pg->vsh_constants[i][j]);
+                    }
+                }
+            }
+            memory_region_set_dirty(
+                &d->ramin, context_address,
+                (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D)
+                    ? vsh_const_offset + vsh_const_size
+                    : sizeof(context_user));
         }
 
         break;
@@ -297,7 +339,6 @@ void pgraph_init(NV2AState *d)
     qemu_mutex_init(&pg->renderer_lock);
     qemu_event_init(&pg->sync_complete, false);
     qemu_event_init(&pg->flush_complete, false);
-    qemu_cond_init(&pg->framebuffer_released);
     qemu_event_init(&pg->renderer_switch_complete, false);
     pg->renderer_switch_phase = PGRAPH_RENDERER_SWITCH_PHASE_IDLE;
 
@@ -314,7 +355,6 @@ void pgraph_init(NV2AState *d)
     /* Force the first shader bind after init to populate uniforms. */
     pg->shader_uniform_inputs_dirty = true;
 
-    pg->material_alpha = 0.0f;
 
     {
         const float pf_1_l = 0.0f;
@@ -363,7 +403,6 @@ void pgraph_reset_unsaved_state(PGRAPHState *pg)
 {
     memset(&pg->beta, 0, sizeof(pg->beta));
     memset(pg->texture_matrix_enable, 0, sizeof(pg->texture_matrix_enable));
-    pg->material_alpha = 0.0f;
     memset(pg->light_infinite_half_vector, 0,
            sizeof(pg->light_infinite_half_vector));
     memset(pg->light_infinite_direction, 0,
@@ -587,13 +626,26 @@ int nv2a_get_framebuffer_surface(void)
     PGRAPHState *pg = &d->pgraph;
     int s = 0;
 
-    qemu_mutex_lock(&pg->renderer_lock);
     assert(!pg->framebuffer_in_use);
-    pg->framebuffer_in_use = true;
+    while (true) {
+        qatomic_set_mb(&pg->framebuffer_in_use, true);
+        if (qatomic_read(&pg->renderer_switch_phase) ==
+            PGRAPH_RENDERER_SWITCH_PHASE_IDLE) {
+            break;
+        }
+        nv2a_release_framebuffer_surface();
+        qemu_event_wait(&pg->renderer_switch_complete);
+    }
+
+    qemu_mutex_lock(&pg->renderer_lock);
     if (pg->renderer->ops.get_framebuffer_surface) {
         s = pg->renderer->ops.get_framebuffer_surface(d);
     }
     qemu_mutex_unlock(&pg->renderer_lock);
+
+    if (!s) {
+        nv2a_release_framebuffer_surface();
+    }
 
     return s;
 }
@@ -703,10 +755,14 @@ void nv2a_release_framebuffer_surface(void)
 {
     NV2AState *d = g_nv2a;
     PGRAPHState *pg = &d->pgraph;
-    qemu_mutex_lock(&pg->renderer_lock);
-    pg->framebuffer_in_use = false;
-    qemu_cond_broadcast(&pg->framebuffer_released);
-    qemu_mutex_unlock(&pg->renderer_lock);
+
+    qatomic_set_mb(&pg->framebuffer_in_use, false);
+    if (qatomic_read(&pg->renderer_switch_phase) ==
+        PGRAPH_RENDERER_SWITCH_PHASE_REQUESTED) {
+        nv2a_pfifo_lock_ext(d);
+        pfifo_kick(d);
+        qemu_mutex_unlock(&d->pfifo.lock);
+    }
 }
 
 float pgraph_valid_surface_scale(float scale)
@@ -885,7 +941,9 @@ static const MethodFunc pgraph_leaf_always[] = {
     LEAF(FLIP_INCREMENT_WRITE) LEAF(INLINE_ARRAY) LEAF(SET_ALPHA_FUNC)
     LEAF(SET_ALPHA_REF) LEAF(SET_ALPHA_TEST_ENABLE)
     LEAF(SET_ANTI_ALIASING_CONTROL) LEAF(SET_BACK_LIGHT_AMBIENT_COLOR)
-    LEAF(SET_BACK_POLYGON_MODE) LEAF(SET_BLEND_COLOR) LEAF(SET_BLEND_ENABLE)
+    LEAF(SET_BACK_MATERIAL_ALPHA) LEAF(SET_BACK_MATERIAL_EMISSION)
+    LEAF(SET_BACK_POLYGON_MODE) LEAF(SET_BACK_SCENE_AMBIENT_COLOR)
+    LEAF(SET_BLEND_COLOR) LEAF(SET_BLEND_ENABLE)
     LEAF(SET_BLEND_EQUATION) LEAF(SET_BLEND_FUNC_DFACTOR)
     LEAF(SET_BLEND_FUNC_SFACTOR) LEAF(SET_CLEAR_RECT_HORIZONTAL)
     LEAF(SET_CLEAR_RECT_VERTICAL) LEAF(SET_CLIP_MAX) LEAF(SET_CLIP_MIN)
@@ -905,6 +963,7 @@ static const MethodFunc pgraph_leaf_always[] = {
     LEAF(SET_FRONT_POLYGON_MODE) LEAF(SET_INVERSE_MODEL_VIEW_MATRIX)
     LEAF(SET_LIGHTING_ENABLE) LEAF(SET_LIGHT_AMBIENT_COLOR)
     LEAF(SET_LIGHT_CONTROL) LEAF(SET_LIGHT_ENABLE_MASK)
+    LEAF(SET_LIGHT_TWO_SIDE_ENABLE)
     LEAF(SET_LINE_SMOOTH_ENABLE) LEAF(SET_LOGIC_OP) LEAF(SET_LOGIC_OP_ENABLE)
     LEAF(SET_MATERIAL_ALPHA) LEAF(SET_MATERIAL_EMISSION)
     LEAF(SET_MODEL_VIEW_MATRIX) LEAF(SET_NORMALIZATION_ENABLE)
@@ -1608,8 +1667,13 @@ DEF_METHOD(NV097, SET_SURFACE_FORMAT)
         GET_MASK(parameter, NV097_SET_SURFACE_FORMAT_COLOR);
     pg->surface_shape.zeta_format =
         GET_MASK(parameter, NV097_SET_SURFACE_FORMAT_ZETA);
-    pg->surface_shape.anti_aliasing =
+    unsigned int anti_aliasing =
         GET_MASK(parameter, NV097_SET_SURFACE_FORMAT_ANTI_ALIASING);
+    if (anti_aliasing != pg->surface_shape.anti_aliasing) {
+        /* feeds the clip region and surface scale uniforms */
+        pgraph_mark_uniforms_dirty(pg);
+    }
+    pg->surface_shape.anti_aliasing = anti_aliasing;
     pg->surface_shape.log_width =
         GET_MASK(parameter, NV097_SET_SURFACE_FORMAT_WIDTH);
     pg->surface_shape.log_height =
@@ -1671,7 +1735,12 @@ DEF_METHOD(NV097, SET_COMBINER_SPECULAR_FOG_CW1)
 DEF_METHOD(NV097, SET_TEXTURE_ADDRESS)
 {
     int slot = (method - NV097_SET_TEXTURE_ADDRESS) / 64;
-    pgraph_reg_w(pg, NV_PGRAPH_TEXADDRESS0 + slot * 4, parameter);
+    unsigned int reg = NV_PGRAPH_TEXADDRESS0 + slot * 4;
+    /* The sampler (wrap modes, border emulation) is built at a rebind. */
+    if (pgraph_reg_r(pg, reg) != parameter) {
+        pg->texture_dirty[slot] = true;
+    }
+    pgraph_reg_w(pg, reg, parameter);
 }
 
 DEF_METHOD(NV097, SET_CONTROL0)
@@ -1717,6 +1786,14 @@ DEF_METHOD(NV097, SET_COLOR_MATERIAL)
              (parameter >> 4) & 3);
     PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_SPECULAR,
              (parameter >> 6) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_EMISSION,
+                (parameter >> 8) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_AMBIENT,
+                (parameter >> 10) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_DIFFUSE,
+                (parameter >> 12) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_SPECULAR,
+                (parameter >> 14) & 3);
 }
 
 DEF_METHOD(NV097, SET_FOG_MODE)
@@ -2258,7 +2335,9 @@ DEF_METHOD_INC(NV097, SET_MATERIAL_EMISSION)
 
 DEF_METHOD(NV097, SET_MATERIAL_ALPHA)
 {
-    pg->material_alpha = *(float*)&parameter;
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_CM_COL][3] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_CM_COL] = true;
+    pgraph_mark_uniforms_dirty(pg);
 }
 
 DEF_METHOD(NV097, SET_SPECULAR_ENABLE)
@@ -2269,6 +2348,14 @@ DEF_METHOD(NV097, SET_SPECULAR_ENABLE)
 DEF_METHOD(NV097, SET_LIGHT_ENABLE_MASK)
 {
     PG_SET_MASK(NV_PGRAPH_CSV0_D, NV_PGRAPH_CSV0_D_LIGHTS, parameter);
+}
+
+DEF_METHOD(NV097, SET_LIGHT_TWO_SIDE_ENABLE)
+{
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_LIGHT_TWO_SIDE_ENABLE,
+                parameter);
+    PG_SET_MASK(NV_PGRAPH_SETUPRASTER,
+                NV_PGRAPH_SETUPRASTER_LIGHT_TWO_SIDE_ENABLE, parameter);
 }
 
 static unsigned int kelvin_map_texgen(uint32_t parameter, unsigned int channel)
@@ -2346,11 +2433,7 @@ DEF_METHOD_INC(NV097, SET_TEXTURE_MATRIX_ENABLE)
 
 DEF_METHOD(NV097, SET_POINT_SIZE)
 {
-    if (parameter > NV097_SET_POINT_SIZE_V_MAX) {
-        return;
-    }
-
-    pgraph_reg_w(pg, NV_PGRAPH_POINTSIZE, parameter);
+    pgraph_set_point_size(pg, parameter);
 }
 
 DEF_METHOD_INC(NV097, SET_PROJECTION_MATRIX)
@@ -2449,6 +2532,7 @@ DEF_METHOD_INC(NV097, SET_SPECULAR_PARAMS)
 {
     int slot = (method - NV097_SET_SPECULAR_PARAMS) / 4;
     pg->specular_params[slot] = *(float *)&parameter;
+    pgraph_mark_uniforms_dirty(pg);
 }
 
 DEF_METHOD_INC(NV097, SET_SCENE_AMBIENT_COLOR)
@@ -2457,6 +2541,29 @@ DEF_METHOD_INC(NV097, SET_SCENE_AMBIENT_COLOR)
     // ??
     pg->ltctxa[NV_IGRAPH_XF_LTCTXA_FR_AMB][slot] = parameter;
     pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_FR_AMB] = true;
+    pgraph_mark_uniforms_dirty(pg);
+}
+
+DEF_METHOD_INC(NV097, SET_BACK_SCENE_AMBIENT_COLOR)
+{
+    int slot = (method - NV097_SET_BACK_SCENE_AMBIENT_COLOR) / 4;
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BR_AMB][slot] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_BR_AMB] = true;
+    pgraph_mark_uniforms_dirty(pg);
+}
+
+DEF_METHOD(NV097, SET_BACK_MATERIAL_ALPHA)
+{
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BCM_COL][3] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_BCM_COL] = true;
+    pgraph_mark_uniforms_dirty(pg);
+}
+
+DEF_METHOD_INC(NV097, SET_BACK_MATERIAL_EMISSION)
+{
+    int slot = (method - NV097_SET_BACK_MATERIAL_EMISSION) / 4;
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BCM_COL][slot] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_BCM_COL] = true;
     pgraph_mark_uniforms_dirty(pg);
 }
 
@@ -2701,11 +2808,13 @@ DEF_METHOD_INC(NV097, SET_LIGHT_AMBIENT_COLOR)
             NV097_SET_LIGHT_INFINITE_HALF_VECTOR + 8:
         part -= NV097_SET_LIGHT_INFINITE_HALF_VECTOR / 4;
         pg->light_infinite_half_vector[slot][part] = *(float*)&parameter;
+        pgraph_mark_uniforms_dirty(pg);
         break;
     case NV097_SET_LIGHT_INFINITE_DIRECTION ...
             NV097_SET_LIGHT_INFINITE_DIRECTION + 8:
         part -= NV097_SET_LIGHT_INFINITE_DIRECTION / 4;
         pg->light_infinite_direction[slot][part] = *(float*)&parameter;
+        pgraph_mark_uniforms_dirty(pg);
         break;
     case NV097_SET_LIGHT_SPOT_FALLOFF ...
             NV097_SET_LIGHT_SPOT_FALLOFF + 8:
@@ -2725,11 +2834,13 @@ DEF_METHOD_INC(NV097, SET_LIGHT_AMBIENT_COLOR)
             NV097_SET_LIGHT_LOCAL_POSITION + 8:
         part -= NV097_SET_LIGHT_LOCAL_POSITION / 4;
         pg->light_local_position[slot][part] = *(float*)&parameter;
+        pgraph_mark_uniforms_dirty(pg);
         break;
     case NV097_SET_LIGHT_LOCAL_ATTENUATION ...
             NV097_SET_LIGHT_LOCAL_ATTENUATION + 8:
         part -= NV097_SET_LIGHT_LOCAL_ATTENUATION / 4;
         pg->light_local_attenuation[slot][part] = *(float*)&parameter;
+        pgraph_mark_uniforms_dirty(pg);
         break;
     default:
         assert(!"Invalid light source prop or unhandled back light prop");
@@ -3221,7 +3332,13 @@ DEF_METHOD(NV097, SET_TEXTURE_PALETTE)
 DEF_METHOD(NV097, SET_TEXTURE_BORDER_COLOR)
 {
     int slot = (method - NV097_SET_TEXTURE_BORDER_COLOR) / 64;
-    pgraph_reg_w(pg, NV_PGRAPH_BORDERCOLOR0 + slot * 4, parameter);
+    unsigned int reg = NV_PGRAPH_BORDERCOLOR0 + slot * 4;
+    /* The sampler's border (custom, or whether the shader emulates it) is
+     * chosen at a rebind; the colour itself is a uniform. */
+    if (pgraph_reg_r(pg, reg) != parameter) {
+        pg->texture_dirty[slot] = true;
+    }
+    pgraph_reg_w(pg, reg, parameter);
 }
 
 DEF_METHOD(NV097, SET_TEXTURE_SET_BUMP_ENV_MAT)
@@ -3614,6 +3731,7 @@ DEF_METHOD_INC(NV097, SET_SPECULAR_PARAMS_BACK)
 {
     int slot = (method - NV097_SET_SPECULAR_PARAMS_BACK) / 4;
     pg->specular_params_back[slot] = *(float *)&parameter;
+    pgraph_mark_uniforms_dirty(pg);
 }
 
 DEF_METHOD(NV097, SET_SHADER_CLIP_PLANE_MODE)
@@ -3880,7 +3998,8 @@ static void do_wait_for_renderer_switch(CPUState *cpu, run_on_cpu_data data)
     NV2AState *d = (NV2AState *)data.host_ptr;
 
     nv2a_pfifo_lock_ext(d);
-    d->pgraph.renderer_switch_phase = PGRAPH_RENDERER_SWITCH_PHASE_CPU_WAITING;
+    qatomic_set(&d->pgraph.renderer_switch_phase,
+                PGRAPH_RENDERER_SWITCH_PHASE_CPU_WAITING);
     pfifo_kick(d);
     qemu_mutex_unlock(&d->pfifo.lock);
     qemu_event_wait(&d->pgraph.renderer_switch_complete);
@@ -3907,8 +4026,15 @@ void pgraph_process_pending(NV2AState *d)
     if (!switch_deferred_to_restart &&
         g_config.display.renderer != pg->renderer->type &&
         pg->renderer_switch_phase == PGRAPH_RENDERER_SWITCH_PHASE_IDLE) {
-        pg->renderer_switch_phase = PGRAPH_RENDERER_SWITCH_PHASE_STARTED;
         qemu_event_reset(&pg->renderer_switch_complete);
+        qatomic_set_mb(&pg->renderer_switch_phase,
+                       PGRAPH_RENDERER_SWITCH_PHASE_REQUESTED);
+    }
+
+    if (pg->renderer_switch_phase == PGRAPH_RENDERER_SWITCH_PHASE_REQUESTED &&
+        !qatomic_read(&pg->framebuffer_in_use)) {
+        qatomic_set(&pg->renderer_switch_phase,
+                    PGRAPH_RENDERER_SWITCH_PHASE_STARTED);
         async_safe_run_on_cpu(qemu_get_cpu(0), do_wait_for_renderer_switch,
                               RUN_ON_CPU_HOST_PTR(d));
     }
@@ -3951,18 +4077,6 @@ void pgraph_process_pending(NV2AState *d)
             pg->renderer->ops.process_pending(d);
 
             qemu_mutex_unlock(&d->pfifo.lock);
-            /*
-             * framebuffer_in_use / framebuffer_released are guarded by
-             * renderer_lock alone (see nv2a_get/release_framebuffer_surface).
-             * Previously pgraph.lock was held across this cond_wait, which
-             * could stall every pgraph engine method (pfifo_run_puller, vCPU
-             * pgraph_write) for up to a display frame on renderer switches.
-             * Hold pgraph.lock only around the subsequent finalize work.
-             */
-            while (pg->framebuffer_in_use) {
-                qemu_cond_wait(&d->pgraph.framebuffer_released,
-                               &d->pgraph.renderer_lock);
-            }
             qemu_mutex_lock(&d->pgraph.lock);
 
             if (pg->renderer->ops.finalize) {
@@ -3976,7 +4090,8 @@ void pgraph_process_pending(NV2AState *d)
         qemu_mutex_unlock(&d->pgraph.lock);
         qemu_mutex_lock(&d->pfifo.lock);
 
-        pg->renderer_switch_phase = PGRAPH_RENDERER_SWITCH_PHASE_IDLE;
+        qatomic_set(&pg->renderer_switch_phase,
+                    PGRAPH_RENDERER_SWITCH_PHASE_IDLE);
         qemu_event_set(&pg->renderer_switch_complete);
     }
 }

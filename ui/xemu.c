@@ -1816,9 +1816,9 @@ static void gl_render_frame(struct xemu_console *scon)
     /* GL defers the delete until the commands that read it complete. */
     if (release_surface_texture) {
         glDeleteTextures(1, &tex);
+    } else {
+        nv2a_release_framebuffer_surface();
     }
-
-    nv2a_release_framebuffer_surface();
 
 #ifdef _WIN32
     if (win32_dxgi_present_is_active()) {
@@ -2504,8 +2504,8 @@ static void screendump_service(struct xemu_console *scon)
                 xemu_hud_save_frame(tex, false, NULL, 0, req->filename,
                                     req->png, &req->err);
                 done = true;
+                nv2a_release_framebuffer_surface();
             }
-            nv2a_release_framebuffer_surface();
         }
     }
     if (!done) {
@@ -3047,7 +3047,11 @@ int main(int argc, char **argv)
      */
     setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "0", 0);
     setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 0);
-    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 0);
+    /*
+     * MVK_CONFIG_FAST_MATH_ENABLED comes from the display.vulkan.
+     * moltenvk_fast_math setting (on by default), set in vk/instance.c
+     * before the driver loads.
+     */
     setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 0);
     setenv("MVK_CONFIG_RESUME_LOST_DEVICE", "1", 0);
     /*

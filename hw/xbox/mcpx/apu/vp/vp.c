@@ -390,6 +390,74 @@ static bool voice_handle_oob(uint16_t h)
     return true;
 }
 
+/* Once-per-run report of a VP method dropped for a guest value that names no slot. */
+static void fe_dropped(bool *warned, uint32_t method, const char *what,
+                       uint32_t value)
+{
+    if (!qatomic_xchg(warned, true)) {
+        fprintf(stderr,
+                "mcpx apu: VP method 0x%x dropped: %s 0x%x out of range "
+                "(reported once per run)\n",
+                (unsigned)method, what, (unsigned)value);
+    }
+}
+
+/*
+ * The voice a VP method names: VOICE_ON/RELEASE/OFF's handle field, FECV's
+ * low 16 bits for VOICE_LOCK (as the FECV setters take it; a release past
+ * the table goes to voice_unlock_all), FEAV's value for an inherited
+ * VOICE_ON. Raw guest values, the 0xFFFF null handle included. What the
+ * hardware does past its 256 voices is unknown: drop
+ * the method, as voice_handle_oob drops a register access, rather than
+ * reach the asserts in is_voice_locked / voice_lock_locked /
+ * voice_reset_filters, ssl[] past its end, or (VOICE_OFF) a notifier up to
+ * ~4 MiB past FENADDR. The report says whether the FE was trapped, since
+ * methods still run (and overwrite FEDECPARAM) while it is.
+ */
+static bool fe_voice_oob(MCPXAPUState *d, uint32_t method, uint32_t h)
+{
+    static bool warned;
+
+    if (__builtin_expect(h < MCPX_HW_MAX_VOICES, 1)) {
+        return false;
+    }
+    if (!qatomic_xchg(&warned, true)) {
+        uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
+        fprintf(stderr,
+                "mcpx apu: VP method 0x%x dropped: voice handle 0x%x out of "
+                "range (FE %s; reported once per run)\n",
+                (unsigned)method, (unsigned)h,
+                (fectl & NV_PAPU_FECTL_FEMETHMODE) ==
+                        NV_PAPU_FECTL_FEMETHMODE_TRAPPED ?
+                    "trapped" : "running");
+    }
+    return true;
+}
+
+/* The HRTF entry SET_HRIR/_X write or SET_VOICE_TAR_HRTF reads. */
+static bool fe_hrtf_entry_oob(uint32_t method, uint32_t entry)
+{
+    static bool warned;
+
+    if (__builtin_expect(entry < HRTF_ENTRY_COUNT, 1)) {
+        return false;
+    }
+    fe_dropped(&warned, method, "HRTF entry", entry);
+    return true;
+}
+
+/* A byte or halfword MMIO write inside a 4-byte-pitch method range. */
+static bool fe_misaligned(uint32_t method)
+{
+    static bool warned;
+
+    if (__builtin_expect(!(method & 3), 1)) {
+        return false;
+    }
+    fe_dropped(&warned, method, "method alignment", method & 3);
+    return true;
+}
+
 static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
                                hwaddr offset, uint32_t mask)
 {
@@ -494,6 +562,11 @@ static void voice_lock_locked(MCPXAPUState *d, uint16_t v, bool lock)
     assert(v < MCPX_HW_MAX_VOICES);
 
     uint64_t mask = 1LL << (v % 64);
+    /* Stamped when the voice becomes locked: a re-lock doesn't restart it */
+    if (lock && !d->det.enabled &&
+        !(qatomic_read(&d->vp.voice_locked[v / 64]) & mask)) {
+        d->vp.lock_since_ns[v] = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    }
     /*
      * is_voice_locked() reads this word with qatomic_read; match the
      * contract here so any future lock-free reader sees a coherent
@@ -523,6 +596,36 @@ static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
     return (qatomic_read(&d->vp.voice_locked[v / 64]) & mask) != 0;
 }
 
+/*
+ * VOICE_LOCK(0) while FECV names no voice. Guests lock a voice with
+ * SET_CURRENT_VOICE(h), VOICE_LOCK(1) and release it with VOICE_LOCK(0)
+ * (DirectSound, every voice update), and xemu keys each lock on FECV as
+ * that method finds it. OutRun 2 (Japan) sends a VOICE_LOCK with FECV past
+ * the voice table at a stage change: it aborted, and dropped it froze,
+ * which fits a lost release (the voice it had locked stays locked, and the
+ * frame thread waits for it: voice_work_dispatch). What the hardware does
+ * is unknown; a release that names no voice is taken to end the locks the
+ * guest holds, all of them.
+ */
+static void voice_unlock_all(MCPXAPUState *d, uint32_t h)
+{
+    static bool warned;
+    int held = 0;
+
+    for (int i = 0; i < ARRAY_SIZE(d->vp.voice_locked); i++) {
+        held += ctpop64(qatomic_xchg(&d->vp.voice_locked[i], 0));
+    }
+    if (!qatomic_xchg(&warned, true)) {
+        fprintf(stderr,
+                "mcpx apu: voice unlock with out-of-range handle 0x%x "
+                "released all %d voice locks (reported once per run)\n",
+                (unsigned)h, held);
+    }
+    if (held && d->vp.unlock_waiter) {
+        qemu_cond_signal(&d->cond);
+    }
+}
+
 static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
                                int8_t value)
 {
@@ -548,9 +651,22 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     qatomic_set(&d->regs[NV_PAPU_FEDECPARAM], argument);
     unsigned int selected_handle, list;
     switch (method) {
-    case NV1BA0_PIO_VOICE_LOCK:
-        voice_lock_locked(d, qatomic_read(&d->regs[NV_PAPU_FECV]), argument & 1);
+    case NV1BA0_PIO_VOICE_LOCK: {
+        uint16_t v = qatomic_read(&d->regs[NV_PAPU_FECV]);
+        if (v >= MCPX_HW_MAX_VOICES && !(argument & 1)) {
+            voice_unlock_all(d, v);
+            break;
+        }
+        if (fe_voice_oob(d, method, v)) {
+            break;
+        }
+        if (!(argument & 1)) {
+            /* A release that names the voice: its locks work again */
+            d->vp.lock_suspect[v / 64] &= ~(1ULL << (v % 64));
+        }
+        voice_lock_locked(d, v, argument & 1);
         break;
+    }
     case NV1BA0_PIO_SET_ANTECEDENT_VOICE:
         qatomic_set(&d->regs[NV_PAPU_FEAV], argument);
         break;
@@ -558,12 +674,20 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
         DPRINTF("VOICE %d ON\n", selected_handle);
 
+        uint32_t feav = qatomic_read(&d->regs[NV_PAPU_FEAV]);
+        list = GET_MASK(feav, NV_PAPU_FEAV_LST);
+        unsigned int antecedent_voice = GET_MASK(feav, NV_PAPU_FEAV_VALUE);
+        if (fe_voice_oob(d, method, selected_handle) ||
+            (list == NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT &&
+             fe_voice_oob(d, method, antecedent_voice))) {
+            break;
+        }
+
         bool locked = is_voice_locked(d, selected_handle);
         if (!locked) {
             voice_lock_locked(d, selected_handle, true);
         }
 
-        list = GET_MASK(qatomic_read(&d->regs[NV_PAPU_FEAV]), NV_PAPU_FEAV_LST);
         if (list != NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT) {
             /* voice is added to the top of the selected list */
             unsigned int top_reg = voice_list_regs[list - 1].top;
@@ -572,11 +696,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
                            qatomic_read(&d->regs[top_reg]));
             qatomic_set(&d->regs[top_reg], selected_handle);
         } else {
-            unsigned int antecedent_voice =
-                GET_MASK(qatomic_read(&d->regs[NV_PAPU_FEAV]), NV_PAPU_FEAV_VALUE);
             /* voice is added after the antecedent voice */
-            assert(antecedent_voice != 0xFFFF);
-
             uint32_t next_handle = voice_get_mask(
                 d, antecedent_voice, NV_PAVS_VOICE_TAR_PITCH_LINK,
                 NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
@@ -650,6 +770,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     }
     case NV1BA0_PIO_VOICE_RELEASE: {
         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
+        if (fe_voice_oob(d, method, selected_handle)) {
+            break;
+        }
 
         // FIXME: What if already in release? Restart envelope?
         // FIXME: Should release count ascend or descend?
@@ -684,10 +807,14 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 
         break;
     }
-    case NV1BA0_PIO_VOICE_OFF:
-        voice_off(d, argument & NV1BA0_PIO_VOICE_OFF_HANDLE,
-                  XEMU_VOICE_WHY_GUEST);
+    case NV1BA0_PIO_VOICE_OFF: {
+        uint16_t v = argument & NV1BA0_PIO_VOICE_OFF_HANDLE;
+        if (fe_voice_oob(d, method, v)) {
+            break;
+        }
+        voice_off(d, v, XEMU_VOICE_WHY_GUEST);
         break;
+    }
     case NV1BA0_PIO_VOICE_PAUSE:
         voice_set_mask(d, argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE,
                        NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_PAUSED,
@@ -746,11 +873,11 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         voice_set_mask(d, current_voice, NV_PAVS_VOICE_CFG_HRTF_TARGET,
                        NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE, handle);
         if (current_voice < MCPX_HW_MAX_3D_VOICES &&
-            handle != HRTF_NULL_HANDLE) {
+            handle != HRTF_NULL_HANDLE &&
+            !fe_hrtf_entry_oob(method, handle)) {
             // FIXME: Xbox software seems to reliably set voice HRTF handles
             // after updating filter parameters, however it may be possible to
             // update parameter targets for an active voice.
-            assert(handle < HRTF_ENTRY_COUNT);
             hrtf_filter_set_target_params(&d->vp.filters[current_voice].hrtf,
                                           d->vp.hrtf.entries[handle].hrir,
                                           d->vp.hrtf.entries[handle].itd);
@@ -803,7 +930,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
                        NV_PAVS_VOICE_PAR_NEXT_EBO, argument);
         break;
     case NV1BA0_PIO_SET_HRIR ... NV1BA0_PIO_SET_HRIR_X - 1: {
-        assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
+        if (fe_hrtf_entry_oob(method, d->vp.hrtf.current_entry)) {
+            break;
+        }
         slot = (method - NV1BA0_PIO_SET_HRIR) / 4;
         int8_t left0 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
         int8_t right0 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
@@ -818,7 +947,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
     }
     case NV1BA0_PIO_SET_HRIR_X: {
-        assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
+        if (fe_hrtf_entry_oob(method, d->vp.hrtf.current_entry)) {
+            break;
+        }
         int8_t left30 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
         int8_t right30 = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
         int16_t itd = GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
@@ -929,8 +1060,13 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
     }
     case NV1BA0_PIO_SET_CURRENT_SSL: {
-        assert((argument & 0x3f) == 0);
-        assert(argument < (MCPX_HW_MAX_SSL_PRDS*NV_PSGE_SIZE));
+        static bool warned;
+        if ((argument & 0x3f) ||
+            argument >= MCPX_HW_MAX_SSL_PRDS * NV_PSGE_SIZE) {
+            /* ssl_base_page keeps its last good value */
+            fe_dropped(&warned, method, "SSL base", argument);
+            break;
+        }
         d->vp.ssl_base_page = argument;
         break;
     }
@@ -939,7 +1075,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         // 64 offset/base pairs relative to segment base
         // FIXME: Entries are 64b, assuming they are stored
         // like this <[offset,length],...>
-        assert((method & 0x3) == 0);
+        if (fe_misaligned(method)) {
+            break;
+        }
         hwaddr addr = qatomic_read(&d->regs[NV_PAPU_VPSSLADDR])
                       + (d->vp.ssl_base_page * 8)
                       + (method - NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET);
@@ -962,35 +1100,38 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
     case NV1BA0_PIO_SET_SUBMIX_HEADROOM ...
          NV1BA0_PIO_SET_SUBMIX_HEADROOM+4*(NUM_MIXBINS-1):
-        assert((method & 3) == 0);
+        if (fe_misaligned(method)) {
+            break;
+        }
         slot = (method-NV1BA0_PIO_SET_SUBMIX_HEADROOM)/4;
         d->vp.submix_headroom[slot] =
             argument & NV1BA0_PIO_SET_SUBMIX_HEADROOM_AMOUNT;
         break;
-    case SE2FE_IDLE_VOICE:
-        if (qatomic_read(&d->regs[NV_PAPU_FETFORCE1]) &
-            NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE) {
-            /*
-             * Collapse the FEMETHMODE + FETRAPREASON masks+sets into a
-             * single atomic store. We hold d->lock so no other writer
-             * contends; a plain read-modify-write under lock would be
-             * correct but the lock-free MMIO reader would still see
-             * four intermediate states across 4 separate atomic ops.
-             * One qatomic_set makes the field transition atomic from
-             * the reader's point of view as well.
-             */
-            uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
-            fectl &= ~(NV_PAPU_FECTL_FEMETHMODE |
-                       NV_PAPU_FECTL_FETRAPREASON);
-            fectl |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED |
-                     NV_PAPU_FECTL_FETRAPREASON_REQUESTED;
-            qatomic_set(&d->regs[NV_PAPU_FECTL], fectl);
-            DPRINTF("idle voice %d\n", argument);
-            d->set_irq = true;
-        } else {
-            assert(!"SE2FE_IDLE_VOICE called but NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE not enabled");
+    case SE2FE_IDLE_VOICE: {
+        /*
+         * Posted by the setup engine's walk (vp_walk), which has checked
+         * FETFORCE1 and stops at the voice until the guest lets the FE run
+         * again. One atomic store moves FEMETHMODE and FETRAPREASON
+         * together, so the lock-free MMIO reader never sees half of it.
+         * FETINTSTS is raised here, once per trap: the guest's handler acks
+         * ISTS before it un-traps, and an interrupt status derived from
+         * FECTL ran it a second time on the stale FEDECMETH/FEDECPARAM.
+         */
+        uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
+        fectl &= ~(NV_PAPU_FECTL_FEMETHMODE |
+                   NV_PAPU_FECTL_FETRAPREASON);
+        fectl |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED |
+                 NV_PAPU_FECTL_FETRAPREASON_REQUESTED;
+        qatomic_set(&d->regs[NV_PAPU_FECTL], fectl);
+        qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_FETINTSTS);
+        DPRINTF("idle voice %d\n", argument);
+        d->set_irq = true;
+        d->vp.walk.trapped_since_ns = 0; /* the watchdog times this trap */
+        if (d->det.enabled) {
+            d->vp.walk.trap_vns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         }
         break;
+    }
     default:
         DPRINTF("Unrecognized method: 0x%08x\n", method);
         assert(!"Unrecognized VP method - could be unimplemented or invalid");
@@ -998,30 +1139,28 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     }
 }
 
-static uint64_t vp_read(void *opaque, hwaddr addr, unsigned int size)
+/*
+ * The FE takes no method while it is trapped or halted: the guest's handler
+ * reads the trapping method from FEDECMETH/FEDECPARAM, edits the voice lists
+ * and lets it run again (FECTL back to free running), and methods written
+ * meanwhile wait in the PIO FIFO, in order. No hardware test shows it; it is
+ * what DirectSound's handler needs (it reads the trap after the walk and
+ * the guest's own writes could land in between), what NVIDIA's other method
+ * engines do on a trap, and what two other emulators settled on. Running
+ * them at once, as xemu did, overwrote FEDECMETH/FEDECPARAM before the
+ * handler read them (6-11% of Azurik's idle-voice traps): Azurik's
+ * DirectSound checks for 0x8000 and only retries, but PGR2's reads
+ * VOICE_LOCK(1)'s argument as the voice.
+ */
+bool mcpx_apu_vp_fe_runs(MCPXAPUState *d)
 {
-    DPRINTF("mcpx apu VP: read [0x%" HWADDR_PRIx "] (%s)\n", addr,
-            get_method_str(addr));
-
-    switch (addr) {
-    case NV1BA0_PIO_FREE:
-        /* we don't simulate the queue for now,
-         * pretend to always be empty */
-        return 0x80;
-    default:
-        break;
-    }
-
-    return 0;
+    return !(qatomic_read(&d->regs[NV_PAPU_FECTL]) &
+             NV_PAPU_FECTL_FEMETHMODE);
 }
 
-static void vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
+/* The VP methods fe_method decodes: vp_write's FE cases */
+static bool vp_method_is_fe(uint32_t addr)
 {
-    MCPXAPUState *d = opaque;
-
-    DPRINTF("mcpx apu VP: [0x%" HWADDR_PRIx "] %s = 0x%lx\n", addr,
-            get_method_str(addr), val);
-
     switch (addr) {
     case NV1BA0_PIO_SET_ANTECEDENT_VOICE:
     case NV1BA0_PIO_VOICE_LOCK:
@@ -1067,17 +1206,176 @@ static void vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     case NV1BA0_PIO_SET_HRTF_HEADROOM:
     case NV1BA0_PIO_SET_SUBMIX_HEADROOM ...
          NV1BA0_PIO_SET_SUBMIX_HEADROOM+4*(NUM_MIXBINS-1):
-        qemu_mutex_lock(&d->lock);
-        fe_method(d, addr, val);
-        qemu_mutex_unlock(&d->lock);
-        break;
+        return true;
+    default:
+        return false;
+    }
+}
 
+static void fe_fifo_push(MCPXAPUState *d, uint32_t method, uint32_t argument)
+{
+    uint32_t count = d->vp.fe_fifo.count;
+
+    if (count >= MCPX_FE_FIFO_CAP) {
+        /* PIO_FREE read 0: the guest wrote without checking it */
+        static bool warned;
+        if (!qatomic_xchg(&warned, true)) {
+            fprintf(stderr, "mcpx apu: VP method 0x%x dropped: %d methods "
+                    "already wait for the FE (FECTL 0x%x; reported once per "
+                    "run)\n", (unsigned)method, MCPX_FE_FIFO_CAP,
+                    (unsigned)qatomic_read(&d->regs[NV_PAPU_FECTL]));
+        }
+        return;
+    }
+    d->vp.fe_fifo.entries[(d->vp.fe_fifo.head + count) % MCPX_FE_FIFO_CAP] =
+        (MCPXAPUFEMethod){ method, argument };
+    qatomic_set(&d->vp.fe_fifo.count, count + 1);
+}
+
+/*
+ * Run the methods that waited while the FE was held, until the FIFO is empty
+ * or the FE is held again. d->lock held; the guest's FECTL write calls it
+ * (mcpx_apu_write), so the methods run before its next instruction.
+ */
+void mcpx_apu_vp_fe_resume(MCPXAPUState *d)
+{
+    while (d->vp.fe_fifo.count && mcpx_apu_vp_fe_runs(d)) {
+        MCPXAPUFEMethod m = d->vp.fe_fifo.entries[d->vp.fe_fifo.head];
+        d->vp.fe_fifo.head = (d->vp.fe_fifo.head + 1) % MCPX_FE_FIFO_CAP;
+        qatomic_set(&d->vp.fe_fifo.count, d->vp.fe_fifo.count - 1);
+        fe_method(d, m.method, m.argument);
+    }
+}
+
+/*
+ * Realtime backstop for a trap the guest's handler never answers: the FE
+ * still trapped 100 ms after the frame thread first saw it so (a handler
+ * takes well under a millisecond). FETINTSTS goes up again if it was acked
+ * or lost (a save from a build that derived it from FECTL), and the caller
+ * raises the IRQ from ISTS, once per 100 ms stretch. d->lock held.
+ */
+#define FE_TRAP_OVERDUE_NS (100 * SCALE_MS)
+
+bool mcpx_apu_vp_trap_overdue(MCPXAPUState *d, int64_t now_ns)
+{
+    uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
+    MCPXAPUVPWalk *w = &d->vp.walk;
+
+    if ((fectl & NV_PAPU_FECTL_FEMETHMODE) !=
+        NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
+        w->trapped_since_ns = 0;
+        return false;
+    }
+    if (!w->trapped_since_ns) {
+        w->trapped_since_ns = now_ns;
+        return false;
+    }
+    if (now_ns - w->trapped_since_ns < FE_TRAP_OVERDUE_NS) {
+        return false;
+    }
+    static bool warned;
+    if (!qatomic_xchg(&warned, true)) {
+        fprintf(stderr, "mcpx apu: FE trapped for over %d ms (FECTL 0x%x, "
+                "ISTS 0x%x, FEDECMETH 0x%x, FEDECPARAM 0x%x); trap interrupt "
+                "raised again (reported once per run)\n",
+                (int)(FE_TRAP_OVERDUE_NS / SCALE_MS), (unsigned)fectl,
+                (unsigned)qatomic_read(&d->regs[NV_PAPU_ISTS]),
+                (unsigned)qatomic_read(&d->regs[NV_PAPU_FEDECMETH]),
+                (unsigned)qatomic_read(&d->regs[NV_PAPU_FEDECPARAM]));
+    }
+    qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_FETINTSTS);
+    w->trapped_since_ns = now_ns;
+    return true;
+}
+
+/*
+ * The same backstop under icount, on the virtual clock from the trap our
+ * walk posted (trap_vns rides in mcpx-apu/walk, so a load goes on as the
+ * run past the save did): FETINTSTS clear, the FE still trapped 100 ms
+ * later. A handler that acks ISTS after it un-traps could clear the next
+ * trap's status. Tick only, BQL and d->lock held.
+ */
+bool mcpx_apu_vp_trap_overdue_det(MCPXAPUState *d, int64_t now_vns)
+{
+    MCPXAPUVPWalk *w = &d->vp.walk;
+
+    if (!w->trapped ||
+        (qatomic_read(&d->regs[NV_PAPU_FECTL]) & NV_PAPU_FECTL_FEMETHMODE) !=
+            NV_PAPU_FECTL_FEMETHMODE_TRAPPED ||
+        (qatomic_read(&d->regs[NV_PAPU_ISTS]) & NV_PAPU_ISTS_FETINTSTS) ||
+        now_vns - w->trap_vns < FE_TRAP_OVERDUE_NS) {
+        return false;
+    }
+    static bool warned;
+    if (!qatomic_xchg(&warned, true)) {
+        fprintf(stderr, "mcpx apu: FE trapped for over %d ms of guest time "
+                "with no trap interrupt pending; raised again (reported once "
+                "per run)\n", (int)(FE_TRAP_OVERDUE_NS / SCALE_MS));
+    }
+    qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_FETINTSTS);
+    w->trap_vns = now_vns;
+    return true;
+}
+
+static uint64_t vp_read(void *opaque, hwaddr addr, unsigned int size)
+{
+    MCPXAPUState *d = opaque;
+
+    DPRINTF("mcpx apu VP: read [0x%" HWADDR_PRIx "] (%s)\n", addr,
+            get_method_str(addr));
+
+    switch (addr) {
+    case NV1BA0_PIO_FREE: {
+        /*
+         * Free FIFO bytes: 0x80 when empty, so DirectSound's wait for 0x80
+         * around a voice start holds until the FE has run every method
+         * before it. Past the hardware's 32 it reads 4, the room
+         * DirectSound polls for before each method, while fe_fifo has
+         * slack: a stretch of writes while the FE is held (its interrupt
+         * late, or the guest holding it) queues instead of spinning, and
+         * only a full fe_fifo makes the guest wait, never drops a method.
+         */
+        uint32_t count = qatomic_read(&d->vp.fe_fifo.count);
+        return count >= MCPX_FE_FIFO_CAP ? 0 :
+               count >= MCPX_FE_FIFO_SLOTS - 1 ? 4 :
+               (MCPX_FE_FIFO_SLOTS - count) * 4;
+    }
+    default:
+        break;
+    }
+
+    return 0;
+}
+
+static void vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
+{
+    MCPXAPUState *d = opaque;
+
+    DPRINTF("mcpx apu VP: [0x%" HWADDR_PRIx "] %s = 0x%lx\n", addr,
+            get_method_str(addr), val);
+
+    if (vp_method_is_fe(addr)) {
+        qemu_mutex_lock(&d->lock);
+        if (d->vp.fe_fifo.count || !mcpx_apu_vp_fe_runs(d)) {
+            fe_fifo_push(d, addr, val);
+        } else {
+            fe_method(d, addr, val);
+        }
+        qemu_mutex_unlock(&d->lock);
+        return;
+    }
+
+    switch (addr) {
     case NV1BA0_PIO_GET_VOICE_POSITION:
     case NV1BA0_PIO_SET_CONTEXT_DMA_NOTIFY:
-    case NV1BA0_PIO_SET_CURRENT_SSL_CONTEXT_DMA:
-        DPRINTF("unhandled method: %" HWADDR_PRIx " = %" HWADDR_PRIx "\n", addr,
-                val);
-        assert(0);
+    case NV1BA0_PIO_SET_CURRENT_SSL_CONTEXT_DMA: {
+        static bool warned;
+        if (!qatomic_xchg(&warned, true)) {
+            fprintf(stderr, "mcpx apu: unimplemented VP method 0x%x ignored "
+                    "(reported once per run)\n", (unsigned)addr);
+        }
+        break;
+    }
     default:
         break;
     }
@@ -1254,10 +1552,15 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
             voice_off(d, v, XEMU_VOICE_WHY_ENV);
         }
         return 0.0f;
-    default:
-        fprintf(stderr, "Unknown envelope state 0x%x\n", cur);
-        assert(!"Unknown envelope state");
+    default: {
+        /* EACUR/EFCUR 8..15 (VOICE_ON's bits, or guest RAM): no such state */
+        static bool warned;
+        if (!qatomic_xchg(&warned, true)) {
+            fprintf(stderr, "mcpx apu: voice %u in unknown envelope state "
+                    "0x%x; silent (reported once per run)\n", v, cur);
+        }
         return 0.0f;
+    }
     }
 }
 
@@ -1391,7 +1694,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         }
 
         DPRINTF("**** STREAMING (%d) ****\n", v);
-        assert(!loop);
+        /* A stream ignores LOOP (it only reaches the debug view) */
 
         ssl_index = d->vp.ssl[v].ssl_index;
         ssl_seg = d->vp.ssl[v].ssl_seg;
@@ -1434,20 +1737,29 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
             }
             return -1;
         }
-        assert(segment_length != 0);
         seg_len = (segment_length >> 0) & 0xffff;
         seg_cs = (segment_length >> 16) & 3;
         seg_spb = (segment_length >> 18) & 0x1f;
         seg_s = (segment_length >> 23) & 1;
-        assert(seg_cs == container_size_index);
-        assert((seg_spb + 1) == samples_per_block);
-        assert(seg_s == stereo);
+        if (segment_length == 0 || seg_len == 0 ||
+            seg_cs != container_size_index ||
+            (seg_spb + 1) != samples_per_block || seg_s != stereo) {
+            /* An SSL entry that disagrees with the voice's format: silence */
+            static bool warned_fmt;
+            if (!qatomic_xchg(&warned_fmt, true)) {
+                fprintf(stderr,
+                        "mcpx apu: voice %u SSL page %d (length 0x%x) "
+                        "disagrees with the voice format; silent until "
+                        "rewritten (reported once per run)\n",
+                        v, page, segment_length);
+            }
+            return -1;
+        }
         container_size_index = seg_cs;
         if (seg_cs == NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_ADPCM) {
             sample_size = NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24;
         }
 
-        assert(seg_len > 0);
         ebo = seg_len - 1; // FIXME: Confirm seg_len-1 is last valid sample index
 
         DPRINTF("Segment: SSL%c[%d]\n", 'A' + ssl_index, ssl_seg);
@@ -1497,9 +1809,9 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
             if (adpcm_block_index != block_index) {
                 uint32_t linear_addr = block_index * block_size;
                 if (stream) {
+                    /* A partial last block (seg_len not a multiple of 64)
+                     * reads whole, bounded by RAM below */
                     hwaddr addr = segment_offset + linear_addr;
-                    int max_seg_byte = (seg_len >> 6) * block_size;
-                    assert(linear_addr + block_size <= max_seg_byte);
                     if (__builtin_expect(addr + block_size <= d->ram_size, 1)) {
                         memcpy(adpcm_block, &d->ram_ptr[addr], block_size);
                     } else {
@@ -1861,7 +2173,7 @@ static void voice_process(MCPXAPUState *d,
      * voice_get_mask semantics (filters[v].voice_buf is guaranteed
      * NULL on entry because the cleanup label reset it last call).
      */
-    bool stereo, paused;
+    bool stereo, paused, voice_on;
     if (in_ram) {
         uint32_t fmt = ldl_le_p(&d->ram_ptr[voice_addr +
                                             NV_PAVS_VOICE_CFG_FMT]);
@@ -1869,11 +2181,23 @@ static void voice_process(MCPXAPUState *d,
                                               NV_PAVS_VOICE_PAR_STATE]);
         stereo = extract_field(fmt, NV_PAVS_VOICE_CFG_FMT_STEREO);
         paused = extract_field(state, NV_PAVS_VOICE_PAR_STATE_PAUSED);
+        voice_on = extract_field(state, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
     } else {
         stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                 NV_PAVS_VOICE_CFG_FMT_STEREO);
-        paused = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                NV_PAVS_VOICE_PAR_STATE_PAUSED);
+        uint32_t state = voice_get_word(d, v, NV_PAVS_VOICE_PAR_STATE);
+        paused = extract_field(state, NV_PAVS_VOICE_PAR_STATE_PAUSED);
+        voice_on = extract_field(state, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+    }
+    /*
+     * The walk queued it active, but the guest may have turned it off
+     * since: a walk stopped at an idle voice lets the guest's handler and
+     * the methods that waited for the FE run before the frame is mixed, as
+     * does the wait for a voice lock (voice_work_dispatch).
+     */
+    if (!voice_on) {
+        d->vp.filters[v].voice_buf = NULL;
+        return;
     }
     unsigned int channels = stereo ? 2 : 1;
 
@@ -2290,7 +2614,16 @@ static void voice_work_enqueue(MCPXAPUState *d, int v, int list)
 {
     VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
 
-    assert(vwd->queue_len < ARRAY_SIZE(vwd->queue));
+    if (__builtin_expect(vwd->queue_len >= ARRAY_SIZE(vwd->queue), 0)) {
+        static bool warned;
+        if (!qatomic_xchg(&warned, true)) {
+            fprintf(stderr, "mcpx apu: more than %d active voices in one "
+                    "frame (a voice list loops or lists share a voice); the "
+                    "rest skipped (reported once per run)\n",
+                    MCPX_HW_MAX_VOICES);
+        }
+        return;
+    }
     vwd->queue[vwd->queue_len++] = (VoiceWorkItem){
         .voice = v,
         .list = list,
@@ -2316,14 +2649,23 @@ static void voice_work_schedule(MCPXAPUState *d)
         // We currently assume that:
         //
         // - MP bin is constant
-        assert(!src || (src == MULTIPASS_BIN_MASK));
-        //
         // - MP voice always clears MP bin
-        assert(!src || (clr == MULTIPASS_BIN_MASK));
-        //
         // - MP source voices are ordered consecutively in voice lists
-        assert(src || (dst & MULTIPASS_BIN_MASK) ||
-               !(dirty & MULTIPASS_BIN_MASK));
+        //
+        // A guest that breaks them gets misgrouped multipass audio, not an
+        // abort: only the partition grouping below depends on them.
+        if ((src && src != MULTIPASS_BIN_MASK) ||
+            (src && clr != MULTIPASS_BIN_MASK) ||
+            (!src && !(dst & MULTIPASS_BIN_MASK) &&
+             (dirty & MULTIPASS_BIN_MASK))) {
+            static bool warned;
+            if (!qatomic_xchg(&warned, true)) {
+                fprintf(stderr, "mcpx apu: multipass voice layout this "
+                        "emulation doesn't group (voice %d: src 0x%x dst 0x%x "
+                        "clr 0x%x; reported once per run)\n",
+                        vwd->queue[i].voice, src, dst, clr);
+            }
+        }
 
         if ((dst & MULTIPASS_BIN_MASK) & ~dirty) {
             group = true;
@@ -2357,6 +2699,58 @@ static bool any_queued_voice_locked(MCPXAPUState *d)
     }
 
     return false;
+}
+
+/*
+ * How long one voice may stay locked before a realtime frame stops waiting
+ * for it. A guest holds a lock across a few MMIO writes, so a voice locked
+ * this long has most likely lost its release (one that named another
+ * voice: locks are keyed on FECV), and waiting on stops the APU, and with
+ * it any game that waits for audio, for good. Timed per voice from when it
+ * became locked, so a burst of lock/update/release sequences never trips
+ * it, and the time the VM spends paused doesn't count (the stamps are
+ * cleared at every resume). A voice released this way is suspect until
+ * the guest releases it by name, and its next locks get the short wait: a
+ * guest that loses every release of a voice would otherwise stall each
+ * frame that meets one of its locks for the full wait.
+ */
+#define VOICE_UNLOCK_WAIT_NS (100 * SCALE_MS)
+#define VOICE_SUSPECT_WAIT_NS (2 * SCALE_MS)
+
+/* Release the queued voices locked too long; true while any stays locked. */
+static bool release_stale_voice_locks(MCPXAPUState *d)
+{
+    VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    bool waiting = false;
+    static bool warned;
+
+    for (int i = 0; i < vwd->queue_len; i++) {
+        uint16_t v = vwd->queue[i].voice;
+        if (!is_voice_locked(d, v)) {
+            continue;
+        }
+        if (!d->vp.lock_since_ns[v]) {
+            /* Locked before a load or a pause: time it from now */
+            d->vp.lock_since_ns[v] = now;
+        }
+        uint64_t bit = 1ULL << (v % 64);
+        bool suspect = d->vp.lock_suspect[v / 64] & bit;
+        if (now - d->vp.lock_since_ns[v] <
+            (suspect ? VOICE_SUSPECT_WAIT_NS : VOICE_UNLOCK_WAIT_NS)) {
+            waiting = true;
+            continue;
+        }
+        if (!qatomic_xchg(&warned, true)) {
+            fprintf(stderr,
+                    "mcpx apu: voice %u locked for over %d ms; released "
+                    "(reported once per run)\n",
+                    v, (int)(VOICE_UNLOCK_WAIT_NS / SCALE_MS));
+        }
+        voice_lock_locked(d, v, false);
+        d->vp.lock_suspect[v / 64] |= bit;
+    }
+    return waiting;
 }
 
 /*
@@ -2411,7 +2805,8 @@ voice_work_dispatch(MCPXAPUState *d,
          * the guest has locked cannot be unlocked here; the tick checks
          * first (mcpx_apu_vp_frame_would_block) and retries later instead.
          */
-        if (d->det.enabled || !any_queued_voice_locked(d)) {
+        if (d->det.enabled || !any_queued_voice_locked(d) ||
+            !release_stale_voice_locks(d)) {
             break;
         }
 
@@ -2489,9 +2884,9 @@ static void voice_work_finalize(MCPXAPUState *d)
 
 /*
  * Deterministic mode: would the next frame queue an active voice the guest
- * has locked? The same walk as mcpx_apu_vp_frame, read-only. Realtime
- * frames wait for the unlock (voice_work_dispatch); the deterministic tick
- * cannot, because the guest is parked while it runs, so it retries later.
+ * has locked? The same walk as vp_walk, read-only. Realtime frames wait for
+ * the unlock (voice_work_dispatch); the deterministic tick cannot, because
+ * the guest is parked while it runs, so it retries later.
  */
 bool mcpx_apu_vp_frame_would_block(MCPXAPUState *d)
 {
@@ -2503,93 +2898,231 @@ bool mcpx_apu_vp_frame_would_block(MCPXAPUState *d)
     }
 
     for (int list = 0; list < 3; list++) {
-        uint32_t v = qatomic_read(&d->regs[voice_list_regs[list].top]);
-        for (int i = 0; v != 0xFFFF && v < MCPX_HW_MAX_VOICES &&
-                        i < MCPX_HW_MAX_VOICES; i++) {
+        uint32_t v = qatomic_read(&d->regs[voice_list_regs[list].top]) &
+                     0xFFFF;
+        for (int i = 0; v < MCPX_HW_MAX_VOICES && i < MCPX_HW_MAX_VOICES;
+             i++) {
             if (voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE) &&
                 is_voice_locked(d, v)) {
                 return true;
             }
-            v = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+            uint32_t next =
+                voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+            if (next == v) {
+                break;
+            }
+            v = next;
         }
     }
     return false;
 }
 
-void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+/* A frame's walk is under way or its voices wait for dispatch. */
+bool mcpx_apu_vp_frame_mid(MCPXAPUState *d)
 {
-    memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
+    return d->vp.walk.active || d->vp.walk.ready;
+}
 
-    /* Process all voices, mixing each into the affected MIXBINs */
-    for (int list = 0; list < 3; list++) {
-        hwaddr top, current, next;
-        top = voice_list_regs[list].top;
-        current = voice_list_regs[list].current;
-        next = voice_list_regs[list].next;
+/*
+ * Deterministic mode: a walked frame (mcpx_apu_vp_walk returned true) whose
+ * queue holds a voice the guest has locked. A frame that resumed after an
+ * idle-voice trap can meet one the read-only check before the frame
+ * (mcpx_apu_vp_frame_would_block) did not; the tick retries the dispatch
+ * later instead of mixing a voice mid-update. Realtime dispatch waits.
+ */
+bool mcpx_apu_vp_dispatch_would_block(MCPXAPUState *d)
+{
+    d->vp.walk.ready = any_queued_voice_locked(d);
+    return d->vp.walk.ready;
+}
 
+static void walk_report(bool *warned, const char *fmt, int list, unsigned v)
+{
+    if (!qatomic_xchg(warned, true)) {
+        fprintf(stderr, "mcpx apu: voice list %d: ", list);
+        fprintf(stderr, fmt, v);
+        fprintf(stderr, " (reported once per run)\n");
+    }
+}
+
+/*
+ * The setup engine's walk over the 2D, 3D and multipass voice lists, which
+ * queues each active voice for this frame and stops at an idle one: the FE
+ * traps on SE2FE_IDLE_VOICE (FEDECPARAM the voice, CVL the voice and NVL the
+ * one after it), and the guest's handler unlinks the voice or leaves it
+ * listed, then lets the FE run again. The walk goes on from CVL if the
+ * handler moved it off the voice (DirectSound points it at the next voice,
+ * or 0xFFFF, when it removes the voice's buffer), else from NVL. Returns
+ * true once every list is walked, false while it is stopped; frames are
+ * gated while the FE is trapped or halted (apu_frames_gated), and the next
+ * call resumes.
+ *
+ * xemu used to trap on every idle voice without stopping, so each frame
+ * reported only the last one: DirectSound leaves some idle voices listed (a
+ * stream's PERSIST voices, a buffer's voices but its last, any while a
+ * voice update holds its busy count), and one of those at the end of the
+ * walk starved every other idle voice. Stop, Play and Flush spin until the
+ * handler takes their voice off its list: OutRun 2 (Japan) froze at a stage
+ * change, issue #5. The handler's CVL/NVL edits never ran either: it saw
+ * the finished walk's 0xFFFF.
+ */
+bool mcpx_apu_vp_walk(MCPXAPUState *d)
+{
+    static bool warned_oob, warned_long, warned_self, warned_notrap,
+                warned_loop;
+    MCPXAPUVPWalk *w = &d->vp.walk;
+
+    if (w->ready) {
+        return true;
+    }
+    if (!w->active) {
+        int64_t trapped_since_ns = w->trapped_since_ns;
+        memset(w, 0, sizeof(*w));
+        w->trapped_since_ns = trapped_since_ns;
+        w->active = true;
+        w->voice = 0xFFFF;
         /*
-         * Guest MMIO can read these indices concurrently via
-         * mcpx_apu_read (which does qatomic_read). Use paired qatomic_*
-         * here so visibility is well-defined on weak-ordering hosts.
+         * Guest MMIO reads these registers lock-free (mcpx_apu_read uses
+         * qatomic_read): store them with qatomic_set.
          */
-        qatomic_set(&d->regs[current], qatomic_read(&d->regs[top]));
-        DPRINTF("list %d current voice %d\n", list,
-                qatomic_read(&d->regs[current]));
+        qatomic_set(&d->regs[voice_list_regs[0].current],
+                    qatomic_read(&d->regs[voice_list_regs[0].top]));
+    } else if (w->voice != 0xFFFF) {
+        hwaddr current = voice_list_regs[w->list].current;
+        uint32_t cur = w->voice;
+        uint32_t cvl = qatomic_read(&d->regs[current]) & 0xFFFF;
+        if (!w->trapped && cvl != w->voice) {
+            cur = cvl; /* the guest moved the walk while it held the FE */
+        } else if (w->trapped) {
+            cur = cvl != w->voice ? cvl :
+                  qatomic_read(&d->regs[voice_list_regs[w->list].next]) &
+                      0xFFFF;
+            /*
+             * DirectSound sets NVL = TVL when it removes the buffer after
+             * the voice and nothing follows it: the end of the list, not a
+             * second pass over it. Only a guest write means that: an NVL
+             * left as the walk set it is the voice's link, which is TVL
+             * itself when a handler took the voice off the head of its list
+             * without moving CVL (Azurik's moves it; one working from a
+             * CVL it read before the trap would not).
+             */
+            if (cvl == w->voice && cur != w->nvl &&
+                cur == (qatomic_read(&d->regs[voice_list_regs[w->list].top]) &
+                        0xFFFF)) {
+                cur = 0xFFFF;
+            }
+        }
+        /* Else not trapped: the FE was held at the voice; look at it again */
+        qatomic_set(&d->regs[current], cur);
+        w->voice = 0xFFFF;
+        w->trapped = false;
+    }
 
-        for (int i = 0; qatomic_read(&d->regs[current]) != 0xFFFF; i++) {
-            /* Make sure not to get stuck... */
-            if (i >= MCPX_HW_MAX_VOICES) {
-                DPRINTF("Voice list contains invalid entry!\n");
+    for (; w->list < 3; w->list++, w->steps = 0) {
+        hwaddr current = voice_list_regs[w->list].current;
+        hwaddr next = voice_list_regs[w->list].next;
+
+        /* CVL starts at TVL: list 0 above, the others as the walk gets there */
+        for (;;) {
+            uint32_t v = qatomic_read(&d->regs[current]) & 0xFFFF;
+            if (v == 0xFFFF) {
                 break;
             }
-
-            uint16_t v = (uint16_t)qatomic_read(&d->regs[current]);
+            if (w->steps >= MCPX_HW_MAX_VOICES) {
+                walk_report(&warned_long, "more than 256 voices from handle "
+                            "%u (a loop?); stopping the walk", w->list, v);
+                break;
+            }
             /*
-             * The handle comes out of guest RAM (NEXT_VOICE_HANDLE) and
-             * is only known to be 16-bit wide; anything >=
-             * MCPX_HW_MAX_VOICES would trip the assert in voice_process
-             * / is_voice_locked, i.e. a guest-triggerable abort. Stop
-             * the walk instead: the rest of this list is unreachable
-             * because the link that produced the bad handle is the only
-             * way to the entries behind it.
-             *
-             * Report it on stderr rather than through DPRINTF, which
-             * expands to nothing unless DEBUG_MCPX is defined (it is
-             * not, in any shipped build - apu_int.h), and not through
-             * qemu_log_mask(LOG_GUEST_ERROR), which is inert unless the
-             * user passes -d guest_errors (qemu_loglevel starts 0 and
-             * xemu's UI never sets it). Rate-limited to once per run: a
-             * guest that produces this can produce it every frame. Only
-             * the APU frame thread runs this loop, so the plain static
-             * flag needs no atomics.
+             * The handle comes out of guest RAM (NEXT_VOICE_HANDLE) or a
+             * guest register write and is only known to be 16 bits wide;
+             * the rest of the list hangs off it, so the list ends here.
              */
             if (v >= MCPX_HW_MAX_VOICES) {
-                static bool warned;
-                if (!warned) {
-                    warned = true;
-                    fprintf(stderr,
-                            "mcpx apu: voice list %d contains out-of-range "
-                            "handle %u (max %d); stopping the walk "
-                            "(reported once per run)\n",
-                            list, (unsigned)v, MCPX_HW_MAX_VOICES - 1);
-                }
+                walk_report(&warned_oob, "out-of-range handle %u; stopping "
+                            "the walk", w->list, v);
                 break;
             }
-            qatomic_set(&d->regs[next],
-                        voice_get_mask(d, v,
-                                       NV_PAVS_VOICE_TAR_PITCH_LINK,
-                                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE));
-            if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
-                fe_method(d, SE2FE_IDLE_VOICE, v);
-            } else {
-                voice_work_enqueue(d, v, list);
+            uint32_t link =
+                voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+            qatomic_set(&d->regs[next], link);
+            /*
+             * A voice the walk already met this frame is passed over, never
+             * mixed or trapped twice: a buffer the guest retired and played
+             * again within the frame, or the guest's handler pointing the
+             * walk back up the list. A loop ends at the step bound.
+             */
+            uint64_t bit = 1ULL << (v % 64);
+            if (w->visited[v / 64] & bit) {
+                walk_report(&warned_loop, "voice %u met twice in one frame; "
+                            "passed over", w->list, v);
+                w->steps++;
+                if (link == v) {
+                    break;
+                }
+                qatomic_set(&d->regs[current], link);
+                continue;
             }
-            qatomic_set(&d->regs[current], qatomic_read(&d->regs[next]));
+            w->visited[v / 64] |= bit;
+            bool active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                         NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+            /*
+             * DirectSound links a voice it took off a list to itself, so one
+             * the walk can still reach is stale: it ends the list (after
+             * being mixed once, if active, rather than up to the step bound),
+             * and an idle one is not handed back to the handler, which knows
+             * it no longer and would leave it there for good.
+             */
+            if (link == v) {
+                walk_report(&warned_self, "voice %u links to itself; "
+                            "stopping the walk", w->list, v);
+                if (active) {
+                    voice_work_enqueue(d, v, w->list);
+                }
+                w->steps++;
+                break;
+            }
+            if (!active) {
+                if (qatomic_read(&d->regs[NV_PAPU_FETFORCE1]) &
+                    NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE) {
+                    w->voice = v;
+                    w->nvl = link;
+                    w->trapped = mcpx_apu_vp_fe_runs(d);
+                    if (w->trapped) {
+                        w->steps++;
+                        fe_method(d, SE2FE_IDLE_VOICE, v);
+                    } else {
+                        /* A held FE takes no method: meet it again later */
+                        w->visited[v / 64] &= ~bit;
+                    }
+                    return false;
+                }
+                walk_report(&warned_notrap, "idle voice %u with "
+                            "NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE clear; not "
+                            "trapped", w->list, v);
+            } else {
+                voice_work_enqueue(d, v, w->list);
+            }
+            w->steps++;
+            qatomic_set(&d->regs[current], link);
+        }
+        if (w->list < 2) {
+            qatomic_set(&d->regs[voice_list_regs[w->list + 1].current],
+                        qatomic_read(&d->regs[voice_list_regs[w->list + 1].top]));
         }
     }
+    w->active = false;
+    return true;
+}
+
+/* Mix the walked frame's voices into the MIXBINs (mcpx_apu_vp_walk first). */
+void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+{
+    d->vp.walk.ready = false;
+    memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
     voice_work_dispatch(d, mixbins);
 
     if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
@@ -2651,6 +3184,139 @@ const VMStateDescription vmstate_vp_voice_history = {
                               sizeof(float)),
         VMSTATE_BUFFER_UNSAFE(hrtf.itd_tar, MCPXAPUVoiceFilter, 0,
                               sizeof(float)),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/*
+ * Methods waiting for a held FE (mcpx-apu/fe-fifo, both modes): a save
+ * made while the guest's handler had the FE trapped or halted. The
+ * subsection goes out only then, so other saves keep their format.
+ */
+static bool vp_fe_fifo_needed(void *opaque)
+{
+    MCPXAPUState *d = opaque;
+    return d->vp.fe_fifo.count != 0;
+}
+
+static int vp_fe_fifo_post_load(void *opaque, int version_id)
+{
+    MCPXAPUState *d = opaque;
+    if (d->vp.fe_fifo.head >= MCPX_FE_FIFO_CAP ||
+        d->vp.fe_fifo.count > MCPX_FE_FIFO_CAP) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0; i < d->vp.fe_fifo.count; i++) {
+        uint32_t k = (d->vp.fe_fifo.head + i) % MCPX_FE_FIFO_CAP;
+        if (!vp_method_is_fe(d->vp.fe_fifo.entries[k].method)) {
+            return -EINVAL;
+        }
+    }
+    /* Methods wait only while the FE is held: a FECTL write drains them */
+    if (d->vp.fe_fifo.count && mcpx_apu_vp_fe_runs(d)) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_vp_fe_method = {
+    .name = "mcpx-apu/fe-method",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(method, MCPXAPUFEMethod),
+        VMSTATE_UINT32(argument, MCPXAPUFEMethod),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+const VMStateDescription vmstate_vp_fe_fifo = {
+    .name = "mcpx-apu/fe-fifo",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = vp_fe_fifo_needed,
+    .post_load = vp_fe_fifo_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(vp.fe_fifo.head, MCPXAPUState),
+        VMSTATE_UINT32(vp.fe_fifo.count, MCPXAPUState),
+        VMSTATE_STRUCT_ARRAY(vp.fe_fifo.entries, MCPXAPUState,
+                             MCPX_FE_FIFO_CAP, 1, vmstate_vp_fe_method,
+                             MCPXAPUFEMethod),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/*
+ * A frame stopped mid-walk at an idle voice, or walked but not yet mixed
+ * (mcpx-apu/walk, deterministic mode only): the tick resumes it, so a load
+ * must too. Normal-mode saves leave it out, so older and upstream builds
+ * still read them: the load's frames stay gated until the guest's handler
+ * lets the FE run, and a fresh walk then follows its list edits (an idle
+ * voice it left listed traps again; the unmixed frame is lost).
+ */
+static bool vp_walk_needed(void *opaque)
+{
+    MCPXAPUState *d = opaque;
+    return d->det.enabled && mcpx_apu_vp_frame_mid(d);
+}
+
+static int vp_walk_post_load(void *opaque, int version_id)
+{
+    MCPXAPUState *d = opaque;
+    VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
+
+    if (d->vp.walk.list < 0 || d->vp.walk.list > 3 ||
+        (d->vp.walk.voice != 0xFFFF &&
+         (d->vp.walk.list > 2 || d->vp.walk.voice >= MCPX_HW_MAX_VOICES)) ||
+        d->vp.walk.steps < 0 || d->vp.walk.steps > MCPX_HW_MAX_VOICES ||
+        vwd->queue_len < 0 || vwd->queue_len > MCPX_HW_MAX_VOICES ||
+        vwd->queue_len > ctpop64(d->vp.walk.visited[0]) +
+                         ctpop64(d->vp.walk.visited[1]) +
+                         ctpop64(d->vp.walk.visited[2]) +
+                         ctpop64(d->vp.walk.visited[3])) {
+        return -EINVAL;
+    }
+    for (int i = 0; i < vwd->queue_len; i++) {
+        if (vwd->queue[i].voice < 0 ||
+            vwd->queue[i].voice >= MCPX_HW_MAX_VOICES ||
+            vwd->queue[i].list < 0 || vwd->queue[i].list > 2) {
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_vp_work_item = {
+    .name = "mcpx-apu/work-item",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32(voice, VoiceWorkItem),
+        VMSTATE_INT32(list, VoiceWorkItem),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+const VMStateDescription vmstate_vp_walk = {
+    .name = "mcpx-apu/walk",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = vp_walk_needed,
+    .post_load = vp_walk_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(vp.walk.active, MCPXAPUState),
+        VMSTATE_BOOL(vp.walk.ready, MCPXAPUState),
+        VMSTATE_BOOL(vp.walk.trapped, MCPXAPUState),
+        VMSTATE_INT32(vp.walk.list, MCPXAPUState),
+        VMSTATE_INT32(vp.walk.steps, MCPXAPUState),
+        VMSTATE_UINT32(vp.walk.voice, MCPXAPUState),
+        VMSTATE_UINT32(vp.walk.nvl, MCPXAPUState),
+        VMSTATE_UINT64_ARRAY(vp.walk.visited, MCPXAPUState, 4),
+        VMSTATE_INT64(vp.walk.trap_vns, MCPXAPUState),
+        VMSTATE_INT32(vp.voice_work_dispatch.queue_len, MCPXAPUState),
+        VMSTATE_STRUCT_ARRAY(vp.voice_work_dispatch.queue, MCPXAPUState,
+                             MCPX_HW_MAX_VOICES, 1, vmstate_vp_work_item,
+                             VoiceWorkItem),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -2717,6 +3383,13 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     memset(d->vp.hrtf_submix, 0, sizeof(d->vp.hrtf_submix));
     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
+    memset(d->vp.lock_since_ns, 0, sizeof(d->vp.lock_since_ns));
+    memset(d->vp.lock_suspect, 0, sizeof(d->vp.lock_suspect));
+    memset(&d->vp.walk, 0, sizeof(d->vp.walk));
+    d->vp.walk.voice = 0xFFFF;
+    d->vp.voice_work_dispatch.queue_len = 0;
+    d->vp.fe_fifo.head = 0;
+    qatomic_set(&d->vp.fe_fifo.count, 0);
     for (int v = 0; v < ARRAY_SIZE(d->vp.filters); v++) {
         hrtf_filter_init(&d->vp.filters[v].hrtf);
     }

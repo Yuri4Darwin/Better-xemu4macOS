@@ -839,6 +839,7 @@ static bool create_logical_device(PGRAPHState *pg, Error **errp)
         F(depthClamp, true),
         F(fillModeNonSolid, false),
         F(geometryShader, false),
+        F(logicOp, false),
         F(occlusionQueryPrecise, false),
         F(samplerAnisotropy, true),
         F(shaderClipDistance, true),
@@ -848,6 +849,8 @@ static bool create_logical_device(PGRAPHState *pg, Error **errp)
         F(depthClamp, true),
         F(fillModeNonSolid, true),
         F(geometryShader, true),
+        /* Optional: without it the NV2A logic op is ignored, as before */
+        F(logicOp, false),
         F(occlusionQueryPrecise, true),
         F(samplerAnisotropy, false),
         F(shaderClipDistance, true),
@@ -882,6 +885,15 @@ static bool create_logical_device(PGRAPHState *pg, Error **errp)
         error_setg(errp, "Device does not support required features");
         return false;
     }
+#ifdef __APPLE__
+    /*
+     * Apple drivers can only emulate geometry shaders in compute
+     * (KosmicKrisp from Mesa 27 advertises them through poly): two
+     * dispatches before every draw, each ending the Metal render encoder,
+     * the cost that made CPU-built fans win. Keep the CPU-built primitives.
+     */
+    r->enabled_physical_device_features.geometryShader = VK_FALSE;
+#endif
     r->supports_geometry_shaders =
         r->enabled_physical_device_features.geometryShader == VK_TRUE;
 
@@ -1411,6 +1423,16 @@ static void driver_accepted(PGRAPHState *pg, const char *why)
         fprintf(stderr, "xemu: Vulkan driver: %s (%s)\n", name, why);
     }
     fprintf(stderr, "- Driver: %s (id %d)\n", r->driver_desc, r->driver_id);
+#ifdef __APPLE__
+    if (r->driver_is_moltenvk) {
+        /* resolve_driver sets it from the setting (on by default), but an
+         * exported or stale LSEnvironment value wins: name the mode the
+         * shaders compile in. */
+        const char *fm = getenv("MVK_CONFIG_FAST_MATH_ENABLED");
+        fprintf(stderr, "- MoltenVK fast math: %s\n",
+                fm ? fm : "driver default");
+    }
+#endif
     if (!vk_driver.device) {
         vk_driver.device = g_strdup(r->device_props.deviceName);
     }
@@ -1425,6 +1447,16 @@ static void driver_accepted(PGRAPHState *pg, const char *why)
 static bool resolve_driver(PGRAPHState *pg, Error **errp)
 {
     vk_driver.setting = g_config.display.vulkan.driver;
+#ifdef __APPLE__
+    /*
+     * Before any driver loads: MoltenVK reads it once, and may load as a
+     * fallback after a KosmicKrisp attempt. Overwrite 0, so an exported
+     * value still wins (benches). Not in Info.plist's LSEnvironment, which
+     * would beat the setting on Finder launches.
+     */
+    setenv("MVK_CONFIG_FAST_MATH_ENABLED",
+           g_config.display.vulkan.moltenvk_fast_math ? "1" : "0", 0);
+#endif
 #ifndef _WIN32
     const char *env = getenv("XEMU_VK_DRIVER");
     if (env && *env) {

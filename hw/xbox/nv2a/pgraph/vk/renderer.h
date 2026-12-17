@@ -62,7 +62,13 @@ typedef struct MemorySyncRequirement {
 typedef struct RenderPass {
     RenderPassState state;
     VkRenderPass render_pass;
+    uint8_t clear_mask; /* RP_CLEAR_*: load ops CLEAR (0: all LOAD) */
 } RenderPass;
+
+/* Attachments a render pass variant clears at load (begin_render_pass) */
+#define RP_CLEAR_COLOR   1
+#define RP_CLEAR_DEPTH   2
+#define RP_CLEAR_STENCIL 4
 
 
 
@@ -253,20 +259,21 @@ typedef struct TextureBinding {
      * array of `num_chunk_hashes` 64-bit XXH3 hashes, one per
      * TEXTURE_CHUNK_SIZE bytes of texture content. On dirty-bitmap fire
      * we re-hash only chunks whose backing pages are dirty; the aggregate
-     * (`hash`) is the XOR of all chunk hashes plus `palette_hash`. Only
-     * allocated for page-aligned textures >= TEXTURE_INCREMENTAL_HASH_MIN;
-     * freed on eviction.
+     * (`hash`) combines all chunk hashes in order, XOR `palette_hash`. Only
+     * allocated for textures >= TEXTURE_INCREMENTAL_HASH_MIN; freed on
+     * eviction.
      */
     uint64_t *chunk_hashes;
     uint32_t num_chunk_hashes;
     uint64_t palette_hash;
     /*
-     * Guest frame (pg->frame_time) in which this binding's content was
-     * last verified against (or uploaded from) guest RAM. Re-binds in
-     * the same frame skip the per-bind dirty-bitmap scan + hash unless
-     * possibly_dirty was raised in between. See create_texture().
+     * Hashes of the last upload's bytes on the texture's first page when
+     * it starts mid-page, on its last page when it ends mid-page on
+     * another, and of its palette (texture_bind_clean).
      */
-    int verified_frame_time;
+    uint64_t head_hash;
+    uint64_t tail_hash;
+    uint64_t upload_palette_hash;
     unsigned int draw_time;
     uint32_t submit_time;
 } TextureBinding;
@@ -283,6 +290,9 @@ typedef struct SamplerKey {
     int max_mipmap_level;
     bool linear;
     bool custom_border_color_enabled;
+    /* PSH_BORDER_EMU_* (texture.c get_border_emu): the shader blends the
+     * border colour in on these axes, which the sampler clamps to the edge */
+    uint8_t border_emu;
 } SamplerKey;
 
 typedef struct SamplerCacheEntry {
@@ -988,6 +998,16 @@ typedef struct PGRAPHVkState {
      * XEMU_VK_CLEAR_IN_PASS=0 gives each clear a pass of its own again.
      */
     bool clear_in_pass;
+    /*
+     * A clear that opens the next render pass and covers the render area
+     * whole asks for those attachments to be cleared at load (RP_CLEAR_*,
+     * values by attachment index) instead of loaded, then drawn over:
+     * pgraph_vk_clear_surface sets it around begin_draw, and
+     * begin_render_pass records what it cleared in pass_cleared.
+     */
+    uint8_t pass_clear_request;
+    uint8_t pass_cleared;
+    VkClearValue pass_clear_values[2];
     /* XEMU_VTX_SPAN_REFUTE=1; vertices the next bound draw reads. */
     bool vtx_span_refute;
     uint32_t refute_draw_vertices;

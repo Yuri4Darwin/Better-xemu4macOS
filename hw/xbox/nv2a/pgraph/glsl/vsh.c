@@ -27,6 +27,16 @@
 
 DEF_UNIFORM_INFO_ARR(VshUniform, VSH_UNIFORM_DECL_X)
 
+static enum MaterialColorSource get_back_color_material_src(uint32_t csv0_c,
+                                                            uint32_t mask)
+{
+    unsigned int src = GET_MASK(csv0_c, mask);
+    /* An undefined value of a guest-written 2-bit field: key it as
+     * MATERIAL rather than assert. */
+    return src <= MATERIAL_COLOR_SRC_SPECULAR ? (enum MaterialColorSource)src :
+                                                MATERIAL_COLOR_SRC_MATERIAL;
+}
+
 static void set_fixed_function_vsh_state(PGRAPHState *pg,
                                          FixedFunctionVshState *state)
 {
@@ -71,6 +81,19 @@ static void set_fixed_function_vsh_state(PGRAPHState *pg,
 
     state->lighting =
         GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_CSV0_C), NV_PGRAPH_CSV0_C_LIGHTING);
+    state->light_two_side = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_CSV0_C),
+                                     NV_PGRAPH_CSV0_C_LIGHT_TWO_SIDE_ENABLE);
+    if (state->lighting && state->light_two_side) {
+        uint32_t csv0_c = pgraph_reg_r(pg, NV_PGRAPH_CSV0_C);
+        state->back_emission_src =
+            get_back_color_material_src(csv0_c, NV_PGRAPH_CSV0_C_BACK_EMISSION);
+        state->back_ambient_src =
+            get_back_color_material_src(csv0_c, NV_PGRAPH_CSV0_C_BACK_AMBIENT);
+        state->back_diffuse_src =
+            get_back_color_material_src(csv0_c, NV_PGRAPH_CSV0_C_BACK_DIFFUSE);
+        state->back_specular_src =
+            get_back_color_material_src(csv0_c, NV_PGRAPH_CSV0_C_BACK_SPECULAR);
+    }
     if (state->lighting) {
         for (int i = 0; i < NV2A_MAX_LIGHTS; i++) {
             state->light[i] =
@@ -206,20 +229,26 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
         "}\n"
         "\n"
         // Clamp to range [2^(-64), 2^64] or [-2^64, -2^(-64)].
+        // On the bit pattern: a fast-math compiler (Metal under MoltenVK's
+        // fast math, KosmicKrisp) may fold the float tests, e.g. turn
+        // 1.0/x > 0.0 into x > 0.0, which sent RCC(+0) to -2^-64 and
+        // clipped Halo 2's HUD. NaN takes the negative branch (-2^64), and
+        // a positive denormal the positive one.
         "float clampAwayZeroInf(float t) {\n"
-        "  if (t > 0.0 || floatBitsToUint(t) == 0) {\n"
-        "    t = clamp(t, uintBitsToFloat(0x1F800000), uintBitsToFloat(0x5F800000));\n"
-        "  } else {\n"
-        "    t = clamp(t, uintBitsToFloat(0xDF800000), uintBitsToFloat(0x9F800000));\n"
-        "  }\n"
-        "  return t;\n"
+        "  uint b = floatBitsToUint(t);\n"
+        "  uint m = b & 0x7FFFFFFFu;\n"
+        "  uint s = m > 0x7F800000u ? 0x80000000u : (b & 0x80000000u);\n"
+        "  return uintBitsToFloat(s | clamp(m, 0x1F800000u, 0x5F800000u));\n"
         "}\n"
         "\n"
-        "vec4 NaNToOne(vec4 src) {\n"
-        "  return mix(src, vec4(1.0), isnan(src));\n"
+        // NaN tests on the bit pattern too: fast math assumes no NaN and
+        // may fold isnan() to false. The same results under IEEE math.
+        "bvec4 isNaNBits(vec4 v) {\n"
+        "  return greaterThan(floatBitsToUint(v) & uvec4(0x7FFFFFFFu),\n"
+        "                     uvec4(0x7F800000u));\n"
         "}\n"
-        "vec4 NaNToValue(vec4 src, float replacement) {\n"
-        "  return mix(src, vec4(replacement), isnan(src));\n"
+        "vec4 NaNToOne(vec4 src) {\n"
+        "  return mix(src, vec4(1.0), isNaNBits(src));\n"
         "}\n"
         "\n"
         // Xbox NV2A rasterizer appears to have 4 bit precision fixed-point
@@ -380,14 +409,23 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
 
         /* Fog is clamped to min/max normal float values here to match HW
          * interpolation. It is then clamped to [0,1] in the pixel shader.
+         * On the bit patterns, which fast math can't fold (it assumes no
+         * inf or NaN, so isinf() and a clamp to +-FLOAT_MAX could go):
+         * the same results under IEEE math.
          */
         // clang-format off
         mstring_append_fmt(
             body,
-            "  if (isinf(fogDistance)) {\n"
+            "  uint fogDistBits = floatBitsToUint(fogDistance) & 0x7FFFFFFFu;\n"
+            "  uint fogBits = floatBitsToUint(fogFactor);\n"
+            "  uint fogMag = fogBits & 0x7FFFFFFFu;\n"
+            "  if (fogDistBits == 0x7F800000u) {\n"
+            "    oFog = vec4(%f);\n"
+            "  } else if (fogMag > 0x7F800000u) {\n"
             "    oFog = vec4(%f);\n"
             "  } else {\n"
-            "    oFog = clamp(NaNToValue(vec4(fogFactor), %f), -FLOAT_MAX, FLOAT_MAX);\n"
+            "    oFog = vec4(uintBitsToFloat((fogBits & 0x80000000u) |\n"
+            "                                min(fogMag, 0x7F7FFFFFu)));\n"
             "  }\n",
             infinite_fogdistance_result, nan_fogfactor_result);
         // clang-format on
@@ -444,6 +482,15 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
         mstring_from_fmt("#version %d\n\n", opts.vulkan ? 450 : 400);
 
     if (opts.vulkan) {
+        /*
+         * Two programs computing one position must agree to the bit for
+         * multipass depth-equal effects (decals, shadows). MoltenVK then
+         * compiles the position chain with Metal's preserveInvariance,
+         * which holds under its fast math (on by default). KosmicKrisp
+         * marks the chain exact only in NIR: its Metal shaders get no
+         * invariance and always compile fast.
+         */
+        mstring_append(output, "invariant gl_Position;\n\n");
         // FIXME: Optimize uniforms
         if (num_uniform_attrs > 0 &&
             opts.use_push_constants_for_uniform_attrs) {
@@ -507,10 +554,6 @@ void pgraph_glsl_set_vsh_uniform_values(PGRAPHState *pg, const VshState *state,
         values->pointSizeReg[0] = state->is_fixed_function ? MAX(1.f, size) :
                                size <= 0.f              ? 1.f :
                                                           size;
-    }
-
-    if (locs[VshUniform_material_alpha] != -1) {
-        values->material_alpha[0] = pg->material_alpha;
     }
 
     if (locs[VshUniform_inlineValue] != -1) {

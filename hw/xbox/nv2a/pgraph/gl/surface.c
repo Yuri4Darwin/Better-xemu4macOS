@@ -264,6 +264,7 @@ static void render_surface_to(NV2AState *d, SurfaceBinding *surface,
     glDisable(GL_DITHER);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
+    glDisable(GL_COLOR_LOGIC_OP);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_DEPTH_TEST);
@@ -1297,8 +1298,8 @@ static void update_surface_part(NV2AState *d, bool upload, bool color)
             }
 
             if (is_compatible) {
-                pg->surface_binding_dim.width = found->width;
-                pg->surface_binding_dim.height = found->height;
+                pgraph_set_surface_binding_dim(pg, found->width,
+                                               found->height);
                 found->upload_pending |= mem_dirty;
                 pg->surface_zeta.buffer_dirty |= color;
                 should_create = false;
@@ -1332,8 +1333,7 @@ static void update_surface_part(NV2AState *d, bool upload, bool color)
                          NULL);
             found = surface_put(d, entry.vram_addr, &entry);
 
-            pg->surface_binding_dim.width = entry.width;
-            pg->surface_binding_dim.height = entry.height;
+            pgraph_set_surface_binding_dim(pg, entry.width, entry.height);
 
             if (color && r->zeta_binding && (r->zeta_binding->width != entry.width || r->zeta_binding->height != entry.height)) {
                 pg->surface_zeta.buffer_dirty = true;

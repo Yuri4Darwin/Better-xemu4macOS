@@ -27,11 +27,26 @@
 
 typedef struct PGRAPHState PGRAPHState;
 
+#define PSH_BORDER_EMU_U (1 << 0)
+#define PSH_BORDER_EMU_V (1 << 1)
+#define PSH_BORDER_EMU_P (1 << 2)
+#define PSH_BORDER_EMU_AXES 0x7
+#define PSH_BORDER_EMU_MAG_LINEAR (1 << 3)
+#define PSH_BORDER_EMU_MIN_LINEAR (1 << 4)
+
 enum PshDepthFormat {
     DEPTH_FORMAT_D24,
     DEPTH_FORMAT_D16,
     DEPTH_FORMAT_F24,
     DEPTH_FORMAT_F16,
+};
+
+enum PshTexEncoding {
+    TEX_ENCODING_DEFAULT,
+    /* X8_Y24 depth stored as a packed integer (Vulkan only). */
+    TEX_ENCODING_X8Y24,
+    /* YB16YA16 stored as R16G16 (R = YA, G = YB). */
+    TEX_ENCODING_YB16YA16,
 };
 
 typedef struct PshState {
@@ -45,18 +60,29 @@ typedef struct PshState {
     uint32_t alpha_inputs[8], alpha_outputs[8];
 
     bool point_sprite;
+    bool light_two_side;
     bool rect_tex[4];
     bool snorm_tex[4];
     bool compare_mode[4][4];
     bool alphakill[4];
     int colorkey_mode[4];
     enum ConvolutionFilter conv_tex[4];
-    bool tex_x8y24[4];
+    enum PshTexEncoding tex_encoding[4];
     int dim_tex[4];
     bool tex_cubemap[4];
 
     float border_logical_size[4][3];
     float border_inv_real_size[4][3];
+
+    /*
+     * Per stage, PSH_BORDER_EMU_* bits: the axes on which the shader stands
+     * in for the sampler's border colour, and the sampler's filters. Only a
+     * renderer without custom sampler border colours sets them (Vulkan
+     * without VK_EXT_custom_border_color: every Apple driver), from the
+     * sampler it bound; the colour is the borderColor uniform
+     * (BORDERCOLOR<stage>).
+     */
+    uint8_t border_emu[4];
 
     bool shadow_map[4];
     enum PshShadowDepthFunc shadow_depth_func;
@@ -81,6 +107,7 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state);
 
 #define PSH_UNIFORM_DECL_X(S, DECL) \
     DECL(S, alphaRef, int, 1)       \
+    DECL(S, borderColor, vec4, 4)   \
     DECL(S, bumpMat, mat2, 4)       \
     DECL(S, bumpOffset, float, 4)   \
     DECL(S, bumpScale, float, 4)    \

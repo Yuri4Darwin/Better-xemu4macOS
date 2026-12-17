@@ -4,6 +4,13 @@ set -e # exit if a command fails
 set -o pipefail # Will return the exit status of make if it fails
 set -o physical # Resolve symlinks when changing directory
 
+MAKE_CMD=""
+if command -v make >/dev/null 2>&1 && make --version 2>/dev/null | grep -q "GNU Make"; then
+    MAKE_CMD="make"
+elif command -v gmake >/dev/null 2>&1; then
+    MAKE_CMD="gmake"
+fi
+
 project_source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
 target_arch=$(uname -m)
@@ -723,7 +730,7 @@ else
         # x86_64 builds take the Darwin/Linux -O3 and no stack
         # protector, native and cross. The 2026-09 "6-10 s after
         # launch" crash once blamed on this flip was SDL's
-        # WIN_OpenClipboard race (subprojects/packagefiles); the plan's
+        # WIN_OpenClipboard race (fixed in SDL 3.4.22); the plan's
         # 7.3 protocol was clean on both -O2 and -O3 (6 launches each,
         # 2026-10-18). arm64 (llvm-mingw, untested on hardware here)
         # stays at -O2.
@@ -789,6 +796,12 @@ case "$platform" in # Adjust compilation options based on platform
         opts="$opts --disable-werror"
         profdata_prefix=""
         setup_pgo
+        postbuild='package_linux'
+        ;;
+    FreeBSD)
+        echo 'Compiling for FreeBSD...'
+        sys_cflags='-Wno-error=redundant-decls'
+        opts="$opts --disable-werror"
         postbuild='package_linux'
         ;;
     Darwin)
@@ -997,8 +1010,8 @@ case "$platform" in # Adjust compilation options based on platform
         if ! echo "$@" | grep -q -- '--prefix' && command -v cygpath >/dev/null 2>&1; then
           opts="$opts --prefix=$(cygpath -m /qemu)"
         fi
-        # Static SDL3 from the wrap, as in CI: it carries the fork's SDL
-        # patches (subprojects/packagefiles), which MSYS2's SDL3.dll lacks.
+        # Static SDL3 from the wrap, as in CI: the pinned release (3.4.22
+        # has the WIN_OpenClipboard fix), not whichever SDL3.dll MSYS2 ships.
         if ! echo "$@" | grep -q 'force_fallback_for'; then
           opts="$opts -Dforce_fallback_for=sdl3"
         fi
@@ -1058,7 +1071,7 @@ set -x # Print commands from now on
     ${opts} \
     "$@"
 
-time make -j"${job_count}" ${target} 2>&1 | tee build.log
+time "${MAKE_CMD}" -j"${job_count}" ${target} 2>&1 | tee build.log
 
 check_pgo_staleness
 

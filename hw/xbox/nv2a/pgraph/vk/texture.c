@@ -29,6 +29,7 @@
 #include "qemu/fast-hash.h"
 #include "qemu/lru.h"
 #include "renderer.h"
+#include "system/physmem.h"
 #include "hw/xbox/nv2a/nsprof.h"
 
 /*
@@ -37,7 +38,7 @@
  * TEXTURE_CHUNK_SIZE is the granularity at which fast_hash results are
  * cached per TextureBinding. When the VRAM dirty bitmap fires, only
  * chunks whose backing pages are actually dirty get re-hashed; stale
- * chunks reuse the cached hash. Combined via XOR into the texture's
+ * chunks reuse the cached hash. Combined in order into the texture's
  * aggregate content hash.
  *
  * 64 KiB keeps per-texture metadata small (a 4 MiB texture = 64 entries =
@@ -927,6 +928,113 @@ static bool check_texture_dirty(NV2AState *d, hwaddr addr, hwaddr size)
                                               DIRTY_MEMORY_NV2A_TEX);
 }
 
+/* The texture's bytes on the page it starts in, when it starts mid-page. */
+static hwaddr texture_head_len(hwaddr tex_addr, hwaddr tex_len)
+{
+    return MIN(TARGET_PAGE_ALIGN(tex_addr) - tex_addr, tex_len);
+}
+
+/* The chunked content hash combines its chunks' hashes in this order. */
+static inline uint64_t texture_chunk_mix(uint64_t h, uint64_t chunk_hash)
+{
+    return h * 0x9E3779B97F4A7C15ull + chunk_hash;
+}
+
+/*
+ * The chunked content hash of a texture's bytes at @data, laid out as in
+ * create_texture: the head fragment up to the first page boundary, then
+ * TEXTURE_CHUNK_SIZE body chunks.
+ */
+static uint64_t texture_chunks_hash(const uint8_t *data, hwaddr tex_addr,
+                                    hwaddr tex_len)
+{
+    hwaddr pos = texture_head_len(tex_addr, tex_len);
+    uint64_t h = pos ? texture_chunk_mix(0, fast_hash(data, pos)) : 0;
+
+    for (; pos < tex_len; pos += TEXTURE_CHUNK_SIZE) {
+        h = texture_chunk_mix(
+            h, fast_hash(data + pos, MIN(TEXTURE_CHUNK_SIZE, tex_len - pos)));
+    }
+    return h;
+}
+
+/* Its bytes on the page it ends in, when it ends mid-page on another page. */
+static hwaddr texture_tail_len(hwaddr tex_addr, hwaddr tex_len)
+{
+    return MIN((tex_addr + tex_len) & ~TARGET_PAGE_MASK,
+               tex_len - texture_head_len(tex_addr, tex_len));
+}
+
+/* What the bind skip compares a boundary page or palette against. */
+static void texture_note_upload(TextureBinding *snode, const uint8_t *tex,
+                                hwaddr tex_addr, hwaddr tex_len,
+                                const uint8_t *pal, hwaddr pal_len)
+{
+    hwaddr tail_len = texture_tail_len(tex_addr, tex_len);
+
+    snode->head_hash = fast_hash(tex, texture_head_len(tex_addr, tex_len));
+    snode->tail_hash = fast_hash(tex + tex_len - tail_len, tail_len);
+    snode->upload_palette_hash = pal ? fast_hash(pal, pal_len) : 0;
+}
+
+/* Any NV2A_TEX bit set over the VRAM range; reads only (none cleared). */
+static bool texture_range_dirty(NV2AState *d, hwaddr addr, hwaddr len)
+{
+    return len && physical_memory_range_dirty(
+                      memory_region_get_ram_addr(d->vram) + addr, len,
+                      DIRTY_MEMORY_NV2A_TEX);
+}
+
+/*
+ * Whether a binding that matched guest RAM at its last check still does,
+ * from the NV2A_TEX bits alone, without consuming them: no bit is cleared
+ * and no TLB entry re-armed, so a set bit stays for the full check. A
+ * texture's boundary pages, and its palette's, can hold other data
+ * (Azurik keeps a 128-byte header before each texture, which starts at
+ * page offset 0x80, and writes it at every bind), so a set bit there is
+ * settled by hashing the texture's bytes on that page, or the palette,
+ * against the last upload's. Azurik's headers keep their pages' bits set
+ * (nothing consumes them while the skip holds), so most of its binds pay
+ * that hash of up to 4 KiB (~0.1 us): the piece to cut if this path is
+ * tuned again. A bit set on an interior page falls through.
+ */
+static bool texture_bind_clean(NV2AState *d, TextureBinding *snode,
+                               hwaddr tex_addr, hwaddr tex_len,
+                               hwaddr pal_addr, hwaddr pal_len)
+{
+    hwaddr head_len, tail_len;
+
+    if (texture_range_dirty(d, pal_addr, pal_len)) {
+        nsprof_event(NSPROF_EV_TEXBIND_EDGE_HASH);
+        if (fast_hash(d->vram_ptr + pal_addr, pal_len) !=
+            snode->upload_palette_hash) {
+            return false;
+        }
+    }
+    if (!texture_range_dirty(d, tex_addr, tex_len)) {
+        return true;
+    }
+    head_len = texture_head_len(tex_addr, tex_len);
+    if (texture_range_dirty(d, tex_addr + head_len, tex_len - head_len)) {
+        tail_len = texture_tail_len(tex_addr, tex_len);
+        if (!tail_len ||
+            texture_range_dirty(d, tex_addr + head_len,
+                                tex_len - head_len - tail_len)) {
+            return false;
+        }
+        nsprof_event(NSPROF_EV_TEXBIND_EDGE_HASH);
+        if (fast_hash(d->vram_ptr + tex_addr + tex_len - tail_len,
+                      tail_len) != snode->tail_hash) {
+            return false;
+        }
+        if (!texture_range_dirty(d, tex_addr, head_len)) {
+            return true;
+        }
+    }
+    nsprof_event(NSPROF_EV_TEXBIND_EDGE_HASH);
+    return fast_hash(d->vram_ptr + tex_addr, head_len) == snode->head_hash;
+}
+
 // Check if any of the pages spanned by the a texture are dirty.
 static bool check_texture_possibly_dirty(NV2AState *d,
                                          hwaddr texture_vram_offset,
@@ -1575,6 +1683,7 @@ static unsigned int vk_format_texel_size(VkFormat format)
     case VK_FORMAT_R16_UNORM:               return 2;
     case VK_FORMAT_B8G8R8A8_UNORM:          return 4;
     case VK_FORMAT_R8G8B8A8_UNORM:          return 4;
+    case VK_FORMAT_R16G16_UNORM:            return 4;
     case VK_FORMAT_R32_UINT:                return 4;
     default:                                return 0;
     }
@@ -1800,6 +1909,76 @@ static bool is_linear_filter_supported_for_format(PGRAPHVkState *r,
 }
 
 /*
+ * Without VK_EXT_custom_border_color (every Apple driver) a sampler has only
+ * transparent black, opaque black and opaque white for a border, and the
+ * view's component mapping may apply to it, where the NV2A returns
+ * BORDERCOLOR as ARGB whatever the texture format (a depth texture's .yz
+ * markers come from the mapping too). Unless the sampler's border is exact,
+ * the sampler clamps the BORDER axes to the edge and the pixel shader blends
+ * the register's colour in (psh.c, border_emu): PSH_BORDER_EMU_* bits, the
+ * axes plus the filters the shader needs to weigh the edge. Cube maps ignore
+ * address modes; texture-sourced borders (Border-T) keep the sampler's.
+ */
+static uint8_t get_border_emu(PGRAPHVkState *r, const TextureShape *s,
+                              uint32_t address, uint32_t border_color,
+                              VkFilter mag_filter, VkFilter min_filter)
+{
+    if (r->custom_border_color_extension_enabled || s->cubemap || s->border) {
+        return 0;
+    }
+
+    uint8_t axes = 0;
+    if (GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRU) ==
+        NV_PGRAPH_TEXADDRESS0_ADDRU_BORDER) {
+        axes |= PSH_BORDER_EMU_U;
+    }
+    if (s->dimensionality >= 2 &&
+        GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRV) ==
+            NV_PGRAPH_TEXADDRESS0_ADDRU_BORDER) {
+        axes |= PSH_BORDER_EMU_V;
+    }
+    if (s->dimensionality > 2 &&
+        GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRP) ==
+            NV_PGRAPH_TEXADDRESS0_ADDRU_BORDER) {
+        axes |= PSH_BORDER_EMU_P;
+    }
+    if (!axes) {
+        return 0;
+    }
+
+    VkColorFormatInfo f = r->color_format_vk_map[s->color_format];
+    const VkComponentMapping *m = &f.component_map;
+    bool identity =
+        (m->r == VK_COMPONENT_SWIZZLE_IDENTITY ||
+         m->r == VK_COMPONENT_SWIZZLE_R) &&
+        (m->g == VK_COMPONENT_SWIZZLE_IDENTITY ||
+         m->g == VK_COMPONENT_SWIZZLE_G) &&
+        (m->b == VK_COMPONENT_SWIZZLE_IDENTITY ||
+         m->b == VK_COMPONENT_SWIZZLE_B) &&
+        (m->a == VK_COMPONENT_SWIZZLE_IDENTITY ||
+         m->a == VK_COMPONENT_SWIZZLE_A);
+    /*
+     * YB16YA16 reads its border as (YA, YB) in R and G
+     * (pgraph_texture_border_color_to_rgba_float): only all-zero and
+     * all-one borders match a stock sampler border there.
+     */
+    bool yb16ya16 =
+        s->color_format == NV097_SET_TEXTURE_FORMAT_COLOR_SZ_YB_16_YA_16 ||
+        s->color_format == NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_YB16YA16;
+    bool exact = identity && f.vk_format != VK_FORMAT_R32_UINT &&
+                 (border_color == 0x00000000 ||
+                  (border_color == 0xff000000 && !yb16ya16) ||
+                  border_color == 0xffffffff);
+    if (exact) {
+        return 0;
+    }
+
+    return axes |
+           (mag_filter == VK_FILTER_LINEAR ? PSH_BORDER_EMU_MAG_LINEAR : 0) |
+           (min_filter == VK_FILTER_LINEAR ? PSH_BORDER_EMU_MIN_LINEAR : 0);
+}
+
+/*
  * The texture/sampler eviction guards refuse nodes referenced by
  * unretired submissions. If a cache ever fills with only-pinned nodes,
  * lru_lookup's eviction would find no victim and lru_evict_one's
@@ -1874,6 +2053,22 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
     sampler_key.linear = f_basic.linear;
     sampler_key.custom_border_color_enabled = r->custom_border_color_extension_enabled;
 
+    unsigned int mag_filter_val = GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MAG);
+    nv2a_vk_bounds_check(mag_filter_val < ARRAY_SIZE(pgraph_texture_mag_filter_vk_map));
+    unsigned int min_filter_val = GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MIN);
+    nv2a_vk_bounds_check(min_filter_val < ARRAY_SIZE(pgraph_texture_min_filter_vk_map));
+
+    VkFilter vk_min_filter, vk_mag_filter;
+    if (is_linear_filter_supported_for_format(r, state.color_format)) {
+        vk_mag_filter = pgraph_texture_mag_filter_vk_map[mag_filter_val];
+        vk_min_filter = pgraph_texture_min_filter_vk_map[min_filter_val];
+    } else {
+        vk_mag_filter = vk_min_filter = VK_FILTER_NEAREST;
+    }
+    sampler_key.border_emu =
+        get_border_emu(r, &state, address, border_color_pack32,
+                       vk_mag_filter, vk_min_filter);
+
     bool possibly_dirty = false;
     bool surface_to_texture = false;
 
@@ -1937,14 +2132,15 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
                 };
             if (is_integer_type) {
                 float rgba[4];
-                pgraph_argb_pack32_to_rgba_float(border_color_pack32, rgba);
+                pgraph_texture_border_color_to_rgba_float(
+                    state.color_format, border_color_pack32, rgba);
                 for (int i = 0; i < 4; i++) {
                     custom_border_color_create_info.customBorderColor.uint32[i] =
                         (uint32_t)((double)rgba[i] * (double)0xffffffff);
                 }
             } else {
-                pgraph_argb_pack32_to_rgba_float(
-                    border_color_pack32,
+                pgraph_texture_border_color_to_rgba_float(
+                    state.color_format, border_color_pack32,
                     custom_border_color_create_info.customBorderColor.float32);
             }
             sampler_next_struct = &custom_border_color_create_info;
@@ -1969,20 +2165,6 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
         if (filter & NV_PGRAPH_TEXFILTER0_BSIGNED)
             NV2A_UNIMPLEMENTED("NV_PGRAPH_TEXFILTER0_BSIGNED");
 
-        VkFilter vk_min_filter, vk_mag_filter;
-        unsigned int mag_filter_val = GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MAG);
-        nv2a_vk_bounds_check(mag_filter_val < ARRAY_SIZE(pgraph_texture_mag_filter_vk_map));
-
-        unsigned int min_filter_val = GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MIN);
-        nv2a_vk_bounds_check(min_filter_val < ARRAY_SIZE(pgraph_texture_min_filter_vk_map));
-
-        if (is_linear_filter_supported_for_format(r, state.color_format)) {
-            vk_mag_filter = pgraph_texture_mag_filter_vk_map[mag_filter_val];
-            vk_min_filter = pgraph_texture_min_filter_vk_map[min_filter_val];
-        } else {
-            vk_mag_filter = vk_min_filter = VK_FILTER_NEAREST;
-        }
-
         unsigned int mip_levels = f_basic.linear ? 1 : state.levels;
 
         bool mipmap_en =
@@ -2006,16 +2188,32 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
         uint32_t sampler_max_anisotropy =
             MIN(r->device_props.limits.maxSamplerAnisotropy, max_anisotropy);
 
+        /* The shader stands in for the border on these axes */
+        uint8_t emu = sampler_key.border_emu;
+        VkSamplerAddressMode address_u =
+            (emu & PSH_BORDER_EMU_U) ?
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE :
+                lookup_texture_address_mode(
+                    GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRU));
+        VkSamplerAddressMode address_v =
+            (emu & PSH_BORDER_EMU_V) ?
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE :
+                lookup_texture_address_mode(
+                    GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRV));
+        VkSamplerAddressMode address_w =
+            (state.dimensionality <= 2) ? 0 :
+            (emu & PSH_BORDER_EMU_P) ?
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE :
+                lookup_texture_address_mode(
+                    GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRP));
+
         VkSamplerCreateInfo sampler_create_info = {
             .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter = vk_mag_filter,
             .minFilter = vk_min_filter,
-            .addressModeU = lookup_texture_address_mode(
-                GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRU)),
-            .addressModeV = lookup_texture_address_mode(
-                GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRV)),
-            .addressModeW = (state.dimensionality > 2) ? lookup_texture_address_mode(
-                GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRP)) : 0,
+            .addressModeU = address_u,
+            .addressModeV = address_v,
+            .addressModeW = address_w,
             .anisotropyEnable =
                 r->enabled_physical_device_features.samplerAnisotropy &&
                 sampler_max_anisotropy > 1,
@@ -2056,23 +2254,26 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
     void *palette_data = (char*)d->vram_ptr + texture_palette_vram_offset;
 
     /*
-     * Once-per-frame content verification. A binding whose content was
-     * already verified (or uploaded) this guest frame and that hasn't
-     * been marked possibly_dirty since can skip the dirty-bitmap scan
-     * and hashing below: a guest write since the verification leaves
-     * page dirty bits set, which the *next* frame's first bind picks
-     * up. Re-binds are the common case (measured ~1100 texture binds
-     * per flip vs ~50 distinct textures), and the per-bind scan cost
-     * 0.5-1.3 ms/flip on the PFIFO thread. The one behavior delta is
-     * a CPU write landing between two binds of the same texture in
-     * the same frame: it now takes effect one frame later
-     * (render-to-texture content is unaffected — surfaces don't take
-     * this path, nor does a binding last filled from one).
+     * Bind fast path. A binding in sync with guest RAM (not marked
+     * possibly_dirty, not last filled from a surface) skips the
+     * test-and-clear scan and hashing below when its NV2A_TEX bits,
+     * read but not consumed, say nothing changed (texture_bind_clean):
+     * every guest write since the bits were last consumed leaves one set
+     * (a TCG store traps on its re-armed TLB entry; DMA, surface
+     * write-backs and blits mark the range), and whoever consumes a bit
+     * over this binding's bytes marks it possibly_dirty. Any other set
+     * bit falls through to the full check, so a CPU write between two
+     * binds of a texture in one frame shows at the second, as on
+     * hardware. Re-binds are the common case (Azurik: 1100-1700 binds a
+     * flip vs ~50 distinct textures), where the full check at every bind
+     * cost 0.5-1.3 ms/flip on the PFIFO thread.
      */
-    bool content_check_skipped = binding_found && !surface_to_texture &&
-                                 !snode->possibly_dirty && !snode->draw_time &&
-                                 snode->verified_frame_time ==
-                                     pg->frame_time;
+    bool content_check_skipped =
+        binding_found && !surface_to_texture && !snode->possibly_dirty &&
+        !snode->draw_time &&
+        texture_bind_clean(d, snode, texture_vram_offset, texture_length,
+                           texture_palette_vram_offset,
+                           texture_palette_data_size);
     if (content_check_skipped) {
         nsprof_event(NSPROF_EV_TEXBIND_SKIP);
     }
@@ -2243,8 +2444,14 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
             }
 
             if (possibly_dirty || snode->draw_time) {
+                /*
+                 * Order-dependent: under a plain XOR, equal chunks cancel,
+                 * so a solid colour filling an even number of chunks hashed
+                 * as any other did (nxdk Texture_CPU_Update RGBA).
+                 */
                 for (uint32_t i = 0; i < expected_chunks; i++) {
-                    content_hash ^= snode->chunk_hashes[i];
+                    content_hash = texture_chunk_mix(content_hash,
+                                                     snode->chunk_hashes[i]);
                 }
                 if (is_indexed) {
                     /*
@@ -2329,11 +2536,19 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
              * A guest write landed between the content hash and the
              * snapshot memcpy, so the snapshot may not match
              * content_hash — rehash the actual bytes we are about to
-             * upload. When no write landed (the common case) the
-             * snapshot is bit-identical to what content_hash covered
-             * and the full re-hash can be skipped entirely.
+             * upload, the way content_hash was taken (chunked or
+             * whole), or the next bind's check never matches it and
+             * uploads the same bytes again. When no write landed (the
+             * common case) the snapshot is bit-identical to what
+             * content_hash covered and the full re-hash can be skipped
+             * entirely.
              */
-            snapshot_hash = fast_hash(texture_snapshot, texture_length);
+            snapshot_hash =
+                texture_length >= TEXTURE_INCREMENTAL_HASH_MIN ?
+                    texture_chunks_hash(texture_snapshot,
+                                        texture_vram_offset,
+                                        texture_length) :
+                    fast_hash(texture_snapshot, texture_length);
             if (is_indexed) {
                 snapshot_hash ^= fast_hash(palette_snapshot,
                                            texture_palette_data_size);
@@ -2368,6 +2583,10 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
                 upload_texture_image(pg, texture_idx, snode,
                                      texture_snapshot, palette_snapshot);
                 snode->hash = snapshot_hash;
+                texture_note_upload(snode, texture_snapshot,
+                                    texture_vram_offset, texture_length,
+                                    palette_snapshot,
+                                    texture_palette_data_size);
                 snode->draw_time = 0;
             }
             /*
@@ -2386,9 +2605,6 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
              * its full contents on every bind forever.
              */
             snode->possibly_dirty = torn_read;
-            if (!torn_read) {
-                snode->verified_frame_time = pg->frame_time;
-            }
         }
 
         NV2A_VK_DGROUP_END();
@@ -2400,8 +2616,12 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
     memcpy(&snode->key, &key, sizeof(key));
     snode->current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     snode->possibly_dirty = torn_read;
-    snode->verified_frame_time = torn_read ? -1 : pg->frame_time;
     snode->hash = snapshot_hash;
+    if (texture_snapshot) {
+        texture_note_upload(snode, texture_snapshot, texture_vram_offset,
+                            texture_length, palette_snapshot,
+                            texture_palette_data_size);
+    }
 
     /*
      * Register the binding in the VRAM spatial index so subsequent
@@ -2554,7 +2774,9 @@ static void texture_cache_entry_init(Lru *lru, LruNode *node, const void *state)
     snode->chunk_hashes = NULL;
     snode->num_chunk_hashes = 0;
     snode->palette_hash = 0;
-    snode->verified_frame_time = -1;
+    snode->head_hash = 0;
+    snode->tail_hash = 0;
+    snode->upload_palette_hash = 0;
     snode->submit_time = 0;
     snode->draw_time = 0;
     snode->hash = 0;

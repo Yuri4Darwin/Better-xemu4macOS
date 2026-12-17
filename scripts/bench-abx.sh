@@ -57,7 +57,7 @@
 #                      each cloned bundle, so its shader and pipeline caches
 #                      start cold at batch start: per arm with two bundles
 #                      (use it whenever the arms differ in glslang or
-#                      MoltenVK: a shared pipeline_cache.bin is rejected and
+#                      MoltenVK: a shared pipeline cache is rejected and
 #                      rewritten on every arm switch), one cache both arms
 #                      share with one bundle (the shader compiler or pipeline
 #                      creation under test). XEMU_BENCH_ISOLATE_CACHES=1
@@ -286,7 +286,6 @@ fi
 # ---- launch-path parity: canonical MVK_CONFIG_* (mirrors main()) ------------
 export MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=0
 export MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=1
-export MVK_CONFIG_FAST_MATH_ENABLED=1
 export MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0
 export MVK_CONFIG_RESUME_LOST_DEVICE=1
 

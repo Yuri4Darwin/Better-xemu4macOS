@@ -221,8 +221,8 @@ typedef struct PGRAPHState {
     bool ltctxb_dirty[NV2A_LTCTXB_COUNT];
     uint32_t ltc1[NV2A_LTC1_COUNT][4];
     bool ltc1_dirty[NV2A_LTC1_COUNT];
-
-    float material_alpha;
+    /* Savestate shadow of ltctxa[CM_COL][3] (nv2a/pgraph-methods). */
+    uint32_t material_alpha_vmstate;
 
     // should figure out where these are in lighting context
     float light_infinite_half_vector[NV2A_MAX_LIGHTS][3];
@@ -299,10 +299,10 @@ typedef struct PGRAPHState {
     QemuEvent sync_complete;
 
     bool framebuffer_in_use;
-    QemuCond framebuffer_released;
 
     enum {
         PGRAPH_RENDERER_SWITCH_PHASE_IDLE,
+        PGRAPH_RENDERER_SWITCH_PHASE_REQUESTED,
         PGRAPH_RENDERER_SWITCH_PHASE_STARTED,
         PGRAPH_RENDERER_SWITCH_PHASE_CPU_WAITING,
     } renderer_switch_phase;
@@ -412,6 +412,22 @@ static inline void pgraph_mark_uniforms_dirty(PGRAPHState *pg)
     pg->shader_uniform_inputs_dirty = true;
 }
 
+/*
+ * The bound surface size feeds the surfaceSize, surfaceScale and clip
+ * uniforms and is no register, so a change marks them (a surface switch
+ * that wrote no viewport constant kept the old values behind the skip gate).
+ */
+static inline void pgraph_set_surface_binding_dim(PGRAPHState *pg, int width,
+                                                  int height)
+{
+    if (pg->surface_binding_dim.width != width ||
+        pg->surface_binding_dim.height != height) {
+        pg->surface_binding_dim.width = width;
+        pg->surface_binding_dim.height = height;
+        pgraph_mark_uniforms_dirty(pg);
+    }
+}
+
 static inline void pgraph_reg_w(PGRAPHState *pg, unsigned int r, uint32_t v)
 {
     assert(r % 4 == 0);
@@ -425,6 +441,19 @@ static inline void pgraph_reg_w(PGRAPHState *pg, unsigned int r, uint32_t v)
         pg->shader_uniform_inputs_dirty = true;
     }
     pg->regs_[r] = v;
+}
+
+static inline void pgraph_set_point_size(PGRAPHState *pg, uint32_t parameter)
+{
+    if (pg->primitive_mode != NV097_SET_BEGIN_END_OP_END) {
+        return;
+    }
+
+    if (parameter > NV097_SET_POINT_SIZE_V_MAX) {
+        return;
+    }
+
+    pgraph_reg_w(pg, NV_PGRAPH_POINTSIZE, parameter);
 }
 
 void pgraph_clear_dirty_reg_map(PGRAPHState *pg);
@@ -613,6 +642,26 @@ static inline void pgraph_argb_pack32_to_rgba_float(uint32_t argb, float *rgba)
     rgba[1] = ((argb >> 8) & 0xFF) / 255.0f; /* green */
     rgba[2] = (argb & 0xFF) / 255.0f; /* blue */
     rgba[3] = ((argb >> 24) & 0xFF) / 255.0f; /* alpha */
+}
+
+static inline void pgraph_texture_border_color_to_rgba_float(
+    unsigned int color_format, uint32_t argb, float *rgba)
+{
+    switch (color_format) {
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_YB_16_YA_16:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_YB16YA16: {
+        uint32_t ya = argb & 0xFFFF;
+        uint32_t yb = argb >> 16;
+        rgba[0] = ya / 65535.0f;
+        rgba[1] = yb / 65535.0f;
+        rgba[2] = 0.0f;
+        rgba[3] = 1.0f;
+        break;
+    }
+    default:
+        pgraph_argb_pack32_to_rgba_float(argb, rgba);
+        break;
+    }
 }
 
 void pgraph_write_zpass_pixel_cnt_report(NV2AState *d, uint32_t parameter, uint32_t result);

@@ -65,6 +65,46 @@ as the 2026-10-18 comparison point.
 - `MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS` stays `0`. Published tags
   are immutable.
 
+## API credits
+
+- `claude-credits` spends the plan's monthly Claude Platform credits,
+  which sit apart from the subscription limits and expire each month.
+  MCP `credits_review` asks Fable or Opus about files, a diff, images or
+  text; `credits_bulk` runs one instruction over many items (batch is
+  half price); `credits_job` and `credits_status` go with them. Workflow
+  scripts use the CLI (`claude-credits review|bulk|job`). The API models
+  have no tools.
+- A Fable seat that hits the subscription's Fable limit sends its
+  text-only or image-judging work to Fable on credits instead of falling
+  back to Opus; work that needs tools still falls back to Opus (owner
+  decision 2026-12-09).
+- Spend them freely wherever they buy accuracy, without asking (owner
+  decision 2026-12-10): unused credit expires. Fable at high effort takes
+  2-5 min, so start a call first and run the local checks beside it.
+  Standing uses:
+  - every code commit the goldens row covers: a review of the working
+    diff (`diff: "HEAD"`) with `role_file:
+    .claude/credits/xemu-reviewer.md`, attaching
+    `.claude/skills/xemu-internals/SKILL.md` and the code around the
+    change; read it before committing;
+  - triage: a premise check of the leading hypothesis, with the log and
+    the code, before the first experiment;
+  - a merge diff (upstream or community) against the invariants, and
+    each upstream commit against the fork hazards (`config_spec.yml`
+    defaults, renamed `getenv` strings, 0F-map SSE opcodes that need
+    xemu-strict-cpuid rows, nv2a leaf handlers) with `credits_bulk`;
+  - a release's whole diff (`docs/RELEASING-macos.md`);
+  - pgraph-tests DIFF images, shot diffs outside the KK bar, the rare
+    new warnings among `build.log`'s ~1,000 known-noise ones, and
+    players' logs against the code they name.
+- A reply is an opinion: verify it against the code before acting on
+  it. A failed or lapsed call never blocks a step: carry on without it,
+  and don't claim it (a commit body, a release's Validation line).
+- Game data in pieces is fine to send whenever it helps (owner decision
+  2026-12-10): RAM excerpts and digests, logs, traces, disassembly,
+  screenshots. Whole images stay home: the fixtures' ISO, qcow2, EEPROM,
+  MCPX and flash BIOS, and full RAM dumps (the tool refuses them too).
+
 ## Skills (load on demand)
 
 `xemu-operate` (build, run, test, ship), `xemu-internals` (invariants,

@@ -46,8 +46,6 @@
     <string>0</string>
     <key>MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS</key>
     <string>0</string>
-    <key>MVK_CONFIG_FAST_MATH_ENABLED</key>
-    <string>1</string>
     <key>MVK_CONFIG_RESUME_LOST_DEVICE</key>
     <string>1</string>
     <!-- Warnings (driver default is INFO): GPU faults in MoltenVK's

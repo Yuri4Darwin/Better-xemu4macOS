@@ -87,6 +87,12 @@ About 15 min of local time on the release commit, before the tag:
    renderer changed, also C1 (+2-3 min): `scripts/bench-det.py
    --renderer offscreen -n 5 -t azurik-stream-e2 -i 'axis ly 1.0' -f 600
    kk=RC.app:XEMU_VK_DRIVER=kosmickrisp`, all five hashes equal.
+9. Started with step 1, on API credits: a review of the release's whole
+   diff, `credits_review` with `diff: "vA.B.C..HEAD"`, `role_file:
+   .claude/credits/xemu-reviewer.md` and the xemu-internals skill
+   attached (a big merge: one call per subsystem). Check each finding
+   against the code before the tag; a real one goes back through the
+   per-change tier.
 
 The notes' Validation line quotes this tier.
 
@@ -144,6 +150,21 @@ line names it (the workflow asserts it). Step 3 then sets
 `kk_respin=<n>` and `kk_asset_sha256` (and `licenses/kosmickrisp` if
 the notices moved), and the commit body names the release. Gate on the
 published asset.
+
+## No macOS runners
+
+GitHub's hosted macOS arm64 runners can run short for hours (v0.16.6's
+release, and v0.16.7's: 13:07 to 01:13 UTC). Jobs are then cancelled
+with "not acquired by Runner", and the macOS launch smokes fail as
+knock-ons ("Artifact not found for name: xemu-macos-universal-release").
+`scripts/ci-rerun.sh <run-id>` waits on a run and reruns its failed
+jobs while that is all that went wrong: exit 0 once green, 1 on
+anything else. A full run covers everything a push run does (release
+legs, universal, launches, every Roswell leg), so during a shortage
+cancel the release commit's push run, dispatch the full matrix at once
+and gate on it alone: half the macOS jobs, and no Roswell twin to
+cancel. The pre-release tier then takes the full run's universal zip.
+The tag's release run takes the same script.
 
 ## Local packaging (CI down)
 

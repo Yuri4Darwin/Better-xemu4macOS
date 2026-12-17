@@ -61,6 +61,50 @@ static bool is_fan_draw(int primitive_mode, int polygon_mode)
             polygon_mode == POLY_MODE_FILL);
 }
 
+/*
+ * Flat shading without geometry shaders (Apple drivers). Metal, like
+ * Vulkan's default, takes a triangle's or line's flat attributes from its
+ * first vertex. NV2A takes a triangle's from its first or last vertex
+ * (FLAT_SHADE_OP; for a fan triangle (v[i+1], v[i+2], v0) those are v[i+1]
+ * and v[i+2]), a polygon's from v0 and a quad's from v3, whichever op is
+ * set. The CPU-built index lists put that vertex first; a last-vertex
+ * triangle list or strip is rebuilt as a rotated triangle list.
+ */
+static void get_flat_shade_op(PGRAPHState *pg, bool *flat, bool *last_vertex)
+{
+    uint32_t control_3 = pgraph_reg_r(pg, NV_PGRAPH_CONTROL_3);
+    *flat = GET_MASK(control_3, NV_PGRAPH_CONTROL_3_SHADEMODE) ==
+            NV_PGRAPH_CONTROL_3_SHADEMODE_FLAT;
+    *last_vertex = *flat && GET_MASK(control_3,
+                                     NV_PGRAPH_CONTROL_3_PROVOKING_VERTEX) ==
+                                NV_PGRAPH_CONTROL_3_PROVOKING_VERTEX_LAST;
+}
+
+/*
+ * A driver without fillModeNonSolid (KosmicKrisp) fills every triangle
+ * whatever polygonMode says (create_pipeline), so line- and point-mode
+ * triangle lists, strips and fans become CPU-built line lists of each
+ * triangle's edges and point lists of its vertices (a point-mode list
+ * draws natively as points).
+ */
+static bool polygon_mode_on_cpu(PGRAPHVkState *r, int primitive_mode,
+                                int polygon_mode)
+{
+    if (r->enabled_physical_device_features.fillModeNonSolid ||
+        polygon_mode == POLY_MODE_FILL) {
+        return false;
+    }
+    switch (primitive_mode) {
+    case PRIM_TYPE_TRIANGLES:
+        return polygon_mode == POLY_MODE_LINE;
+    case PRIM_TYPE_TRIANGLE_STRIP:
+    case PRIM_TYPE_TRIANGLE_FAN:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* From the draw's geometry state and init-time renderer fields only */
 static VkPrimitiveTopology get_primitive_topology(PGRAPHVkState *r,
                                                   const GeomState *geom)
@@ -70,12 +114,16 @@ static VkPrimitiveTopology get_primitive_topology(PGRAPHVkState *r,
 
     // TODO: MoltenVK Fix: change this when there's a better solution for MoltenVK.
     if (!r->supports_geometry_shaders) {
+        if (polygon_mode_on_cpu(r, primitive_mode, polygon_mode)) {
+            return polygon_mode == POLY_MODE_LINE ?
+                       VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
+                       VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        }
         switch (primitive_mode) {
         case PRIM_TYPE_LINE_LOOP:
             return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
         case PRIM_TYPE_QUADS:
         case PRIM_TYPE_QUAD_STRIP:
-        case PRIM_TYPE_TRIANGLES:
             if (polygon_mode == POLY_MODE_FILL) {
                 return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
             } else if (polygon_mode == POLY_MODE_LINE) {
@@ -83,6 +131,17 @@ static VkPrimitiveTopology get_primitive_topology(PGRAPHVkState *r,
             } else {
                 return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
             }
+        case PRIM_TYPE_TRIANGLES:
+            /* Line mode outlines each triangle through polygonMode, as
+             * the CPU-built fans do. */
+            return polygon_mode == POLY_MODE_POINT ?
+                       VK_PRIMITIVE_TOPOLOGY_POINT_LIST :
+                       VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        case PRIM_TYPE_TRIANGLE_STRIP:
+            if (!geom->smooth_shading && !geom->first_vertex_is_provoking) {
+                return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            }
+            break;
         case PRIM_TYPE_POLYGON:
             if (polygon_mode == POLY_MODE_LINE) {
                 return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
@@ -164,20 +223,22 @@ static bool draw_needs_primitive_emulation(PGRAPHState *pg)
         return false;
     }
 
+    if (polygon_mode_on_cpu(r, primitive_mode, polygon_mode)) {
+        return true;
+    }
+
+    bool flat, last_vertex;
+    get_flat_shade_op(pg, &flat, &last_vertex);
+
     switch (primitive_mode) {
     case PRIM_TYPE_LINE_LOOP:
     case PRIM_TYPE_QUADS:
     case PRIM_TYPE_QUAD_STRIP:
         return true;
-    case PRIM_TYPE_TRIANGLES: {
-        // MoltenVK lacks reliable support for VK_EXT_provoking_vertex.
-        // We detect the expected provoking vertex behavior from hardware
-        // registers to emulate the vertex rotation on the CPU later if needed.
-        bool first_vertex = (pgraph_reg_r(pg, NV_PGRAPH_CONTROL_3) &
-                             NV_PGRAPH_CONTROL_3_PROVOKING_VERTEX) ==
-                            NV_PGRAPH_CONTROL_3_PROVOKING_VERTEX_FIRST;
-        return first_vertex;
-    }
+    case PRIM_TYPE_TRIANGLES:
+        return last_vertex && polygon_mode != POLY_MODE_POINT;
+    case PRIM_TYPE_TRIANGLE_STRIP:
+        return last_vertex;
     case PRIM_TYPE_POLYGON:
         return polygon_mode == POLY_MODE_LINE;
     default:
@@ -190,6 +251,13 @@ static size_t get_max_emulated_index_count(PGRAPHState *pg, uint32_t in_count)
     int polygon_mode = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER),
                                 NV_PGRAPH_SETUPRASTER_FRONTFACEMODE);
     int primitive_mode = pg->primitive_mode;
+    /* Three edges, six indices, per triangle outlined on the CPU */
+    size_t tri_indices =
+        polygon_mode == POLY_MODE_LINE &&
+                polygon_mode_on_cpu(pg->vk_renderer_state, primitive_mode,
+                                    polygon_mode) ?
+            6 :
+            3;
 
     size_t result = 0;
     switch (primitive_mode) {
@@ -219,7 +287,10 @@ static size_t get_max_emulated_index_count(PGRAPHState *pg, uint32_t in_count)
         break;
     }
     case PRIM_TYPE_TRIANGLES:
-        result = in_count;
+        result = in_count / 3 * tri_indices;
+        break;
+    case PRIM_TYPE_TRIANGLE_STRIP:
+        result = in_count >= 3 ? (in_count - 2) * tri_indices : 0;
         break;
     case PRIM_TYPE_POLYGON:
         if (polygon_mode == POLY_MODE_FILL) {
@@ -231,7 +302,7 @@ static size_t get_max_emulated_index_count(PGRAPHState *pg, uint32_t in_count)
         }
         break;
     case PRIM_TYPE_TRIANGLE_FAN:
-        result = in_count >= 3 ? (in_count - 2) * 3 : 0;
+        result = in_count >= 3 ? (in_count - 2) * tri_indices : 0;
         break;
     default:
         result = 0;
@@ -252,14 +323,38 @@ static uint32_t *get_emulated_indices_buf(PGRAPHVkState *r, size_t count)
     return r->emulated_indices_buf;
 }
 
-static size_t build_emulated_indices_from_array(PGRAPHState *pg, uint32_t start,
-                                                uint32_t count, uint32_t *out)
+/*
+ * The index list of a draw that needs primitive emulation: vertex k of the
+ * draw is in[k] (inline elements) or start + k (arrays). Quads split along
+ * the hardware's diagonal (v0-v2; v1-v2 for a quad strip's quad) unless
+ * flat shading needs v3 first in both triangles, which takes the other
+ * diagonal: same pixels for a parallelogram, interpolation differs only
+ * where the quad's attributes aren't affine over it.
+ */
+static size_t build_emulated_indices(PGRAPHState *pg, const uint32_t *in,
+                                     uint32_t start, uint32_t count,
+                                     uint32_t *out)
 {
-    int polygon_mode = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER),
-                                NV_PGRAPH_SETUPRASTER_FRONTFACEMODE);
+    uint32_t setupraster = pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER);
+    int polygon_mode =
+        GET_MASK(setupraster, NV_PGRAPH_SETUPRASTER_FRONTFACEMODE);
     int primitive_mode = pg->primitive_mode;
+    bool flat, last_vertex;
+    get_flat_shade_op(pg, &flat, &last_vertex);
+    bool outline = polygon_mode == POLY_MODE_LINE &&
+                   polygon_mode_on_cpu(pg->vk_renderer_state, primitive_mode,
+                                       polygon_mode);
     size_t j = 0;
 
+    /* Lines are never culled; outlines lose one-sided culling (no facing
+     * without the transformed vertices), but not culling of both sides. */
+    if (outline && (setupraster & NV_PGRAPH_SETUPRASTER_CULLENABLE) &&
+        GET_MASK(setupraster, NV_PGRAPH_SETUPRASTER_CULLCTRL) ==
+            NV_PGRAPH_SETUPRASTER_CULLCTRL_FRONT_AND_BACK) {
+        return 0;
+    }
+
+#define IDX(k) (in ? in[(k)] : start + (k))
 #define EMIT2(a, b)     \
     do {                \
         out[j++] = (a); \
@@ -278,12 +373,60 @@ static size_t build_emulated_indices_from_array(PGRAPHState *pg, uint32_t start,
         out[j++] = (c);   \
         out[j++] = (d);   \
     } while (0)
+/* A triangle, or its three edges from the same first vertex */
+#define EMIT_TRI(a, b, c)    \
+    do {                     \
+        if (outline) {       \
+            EMIT2((a), (b)); \
+            EMIT2((b), (c)); \
+            EMIT2((c), (a)); \
+        } else {             \
+            EMIT3(a, b, c);  \
+        }                    \
+    } while (0)
 
-    if (is_fan_draw(primitive_mode, polygon_mode)) {
-        /* Fan triangle i is (v[i+1], v[i+2], v0), the Vulkan order:
-         * same winding, same provoking vertex. */
-        for (uint32_t i = 0; i + 2 < count; i++) {
-            EMIT3(start + i + 1, start + i + 2, start);
+    bool fan = is_fan_draw(primitive_mode, polygon_mode);
+    if (fan || primitive_mode == PRIM_TYPE_TRIANGLE_STRIP) {
+        /*
+         * The native path enables primitive restart for fans and strips,
+         * so a 0xFFFFFFFF element starts a new one here too.
+         */
+        uint32_t first = 0;
+        while (first < count) {
+            uint32_t end = first;
+            if (in) {
+                while (end < count && in[end] != 0xFFFFFFFF) {
+                    end++;
+                }
+            } else {
+                end = count;
+            }
+            for (uint32_t i = first; i + 2 < end; i++) {
+                if (fan) {
+                    /* (v[i+1], v[i+2], v0), the Vulkan order and winding */
+                    uint32_t a = IDX(i + 1), b = IDX(i + 2), c = IDX(first);
+                    if (flat && primitive_mode == PRIM_TYPE_POLYGON) {
+                        EMIT_TRI(c, a, b);
+                    } else if (last_vertex) {
+                        EMIT_TRI(b, c, a);
+                    } else {
+                        EMIT_TRI(a, b, c);
+                    }
+                } else {
+                    /* (v[i], v[i+1], v[i+2]), odd ones (v[i], v[i+2],
+                     * v[i+1]): the Vulkan order and winding */
+                    uint32_t a = IDX(i), b = IDX(i + 1), c = IDX(i + 2);
+                    bool odd = (i - first) & 1;
+                    if (!last_vertex) {
+                        EMIT_TRI(a, odd ? c : b, odd ? b : c);
+                    } else if (odd) {
+                        EMIT_TRI(c, b, a);
+                    } else {
+                        EMIT_TRI(c, a, b);
+                    }
+                }
+            }
+            first = end + 1;
         }
         goto out;
     }
@@ -295,23 +438,32 @@ static size_t build_emulated_indices_from_array(PGRAPHState *pg, uint32_t start,
             break;
         }
         for (uint32_t i = 0; i < count - 1; i++) {
-            EMIT2(start + i, start + i + 1);
+            EMIT2(IDX(i), IDX(i + 1));
         }
-        EMIT2(start + count - 1, start);
+        EMIT2(IDX(count - 1), IDX(0));
         break;
     case PRIM_TYPE_QUADS:
         for (uint32_t i = 0; i + 3 < count; i += 4) {
-            uint32_t v0 = start + i;
-            uint32_t v1 = start + i + 1;
-            uint32_t v2 = start + i + 2;
-            uint32_t v3 = start + i + 3;
+            uint32_t v0 = IDX(i);
+            uint32_t v1 = IDX(i + 1);
+            uint32_t v2 = IDX(i + 2);
+            uint32_t v3 = IDX(i + 3);
             if (polygon_mode == POLY_MODE_FILL) {
-                EMIT3(v0, v1, v3);
-                EMIT3(v1, v2, v3);
+                if (flat) {
+                    EMIT3(v3, v0, v1);
+                    EMIT3(v3, v1, v2);
+                } else {
+                    EMIT3(v1, v2, v0);
+                    EMIT3(v2, v3, v0);
+                }
             } else if (polygon_mode == POLY_MODE_LINE) {
                 EMIT2(v0, v1);
                 EMIT2(v1, v2);
-                EMIT2(v2, v3);
+                if (flat) {
+                    EMIT2(v3, v2);
+                } else {
+                    EMIT2(v2, v3);
+                }
                 EMIT2(v3, v0);
             } else {
                 EMIT4(v0, v1, v2, v3);
@@ -320,16 +472,25 @@ static size_t build_emulated_indices_from_array(PGRAPHState *pg, uint32_t start,
         break;
     case PRIM_TYPE_QUAD_STRIP:
         for (uint32_t i = 0; i + 3 < count; i += 2) {
-            uint32_t v0 = start + i;
-            uint32_t v1 = start + i + 1;
-            uint32_t v2 = start + i + 2;
-            uint32_t v3 = start + i + 3;
+            uint32_t v0 = IDX(i);
+            uint32_t v1 = IDX(i + 1);
+            uint32_t v2 = IDX(i + 2);
+            uint32_t v3 = IDX(i + 3);
             if (polygon_mode == POLY_MODE_FILL) {
-                EMIT3(v0, v1, v3);
-                EMIT3(v0, v3, v2);
+                if (flat) {
+                    EMIT3(v3, v0, v1);
+                    EMIT3(v3, v2, v0);
+                } else {
+                    EMIT3(v0, v1, v2);
+                    EMIT3(v2, v1, v3);
+                }
             } else if (polygon_mode == POLY_MODE_LINE) {
                 EMIT2(v0, v1);
-                EMIT2(v1, v3);
+                if (flat) {
+                    EMIT2(v3, v1);
+                } else {
+                    EMIT2(v1, v3);
+                }
                 EMIT2(v3, v2);
                 EMIT2(v2, v0);
             } else {
@@ -337,32 +498,36 @@ static size_t build_emulated_indices_from_array(PGRAPHState *pg, uint32_t start,
             }
         }
         break;
-    case PRIM_TYPE_TRIANGLES: {
-        bool first_vertex = (pgraph_reg_r(pg, NV_PGRAPH_CONTROL_3) &
-                             NV_PGRAPH_CONTROL_3_PROVOKING_VERTEX) ==
-                            NV_PGRAPH_CONTROL_3_PROVOKING_VERTEX_FIRST;
-        if (first_vertex && polygon_mode == POLY_MODE_FILL) {
-            // Emulate provoking vertex = first (required by Xbox) on macOS by
-            // rotating the indices manually since Apple's Metal API lacks
-            // provoking vertex control.
-            for (uint32_t i = 0; i + 2 < count; i += 3) {
-                uint32_t v0 = start + i;
-                uint32_t v1 = start + i + 1;
-                uint32_t v2 = start + i + 2;
-                EMIT3(v1, v2, v0);
+    case PRIM_TYPE_TRIANGLES:
+        /* A last-vertex flat list, or one outlined on the CPU */
+        for (uint32_t i = 0; i + 2 < count; i += 3) {
+            uint32_t v0 = IDX(i);
+            uint32_t v1 = IDX(i + 1);
+            uint32_t v2 = IDX(i + 2);
+            if (last_vertex) {
+                EMIT_TRI(v2, v0, v1);
+            } else {
+                EMIT_TRI(v0, v1, v2);
             }
         }
         break;
-    }
     default:
         break;
     }
 
 out:
+#undef EMIT_TRI
 #undef EMIT4
 #undef EMIT3
 #undef EMIT2
+#undef IDX
     return j;
+}
+
+static size_t build_emulated_indices_from_array(PGRAPHState *pg, uint32_t start,
+                                                uint32_t count, uint32_t *out)
+{
+    return build_emulated_indices(pg, NULL, start, count, out);
 }
 
 static size_t build_emulated_indices_from_elements(PGRAPHState *pg,
@@ -370,122 +535,7 @@ static size_t build_emulated_indices_from_elements(PGRAPHState *pg,
                                                    uint32_t in_count,
                                                    uint32_t *out)
 {
-    int polygon_mode = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER),
-                                NV_PGRAPH_SETUPRASTER_FRONTFACEMODE);
-    int primitive_mode = pg->primitive_mode;
-    size_t j = 0;
-
-#define EMIT2(a, b)     \
-    do {                \
-        out[j++] = (a); \
-        out[j++] = (b); \
-    } while (0)
-#define EMIT3(a, b, c)  \
-    do {                \
-        out[j++] = (a); \
-        out[j++] = (b); \
-        out[j++] = (c); \
-    } while (0)
-#define EMIT4(a, b, c, d) \
-    do {                  \
-        out[j++] = (a);   \
-        out[j++] = (b);   \
-        out[j++] = (c);   \
-        out[j++] = (d);   \
-    } while (0)
-
-    if (is_fan_draw(primitive_mode, polygon_mode)) {
-        /*
-         * Fan triangle i is (v[i+1], v[i+2], v0), the Vulkan order. The
-         * native path enabled primitive restart for fans, so a
-         * 0xFFFFFFFF index starts a new fan here too.
-         */
-        uint32_t first = 0;
-        while (first < in_count) {
-            uint32_t end = first;
-            while (end < in_count && in[end] != 0xFFFFFFFF) {
-                end++;
-            }
-            for (uint32_t i = first; i + 2 < end; i++) {
-                EMIT3(in[i + 1], in[i + 2], in[first]);
-            }
-            first = end + 1;
-        }
-        goto out;
-    }
-
-    switch (primitive_mode) {
-    case PRIM_TYPE_LINE_LOOP:
-    case PRIM_TYPE_POLYGON:
-        if (in_count <= 1) {
-            break;
-        }
-        for (uint32_t i = 0; i < in_count - 1; i++) {
-            EMIT2(in[i], in[i + 1]);
-        }
-        EMIT2(in[in_count - 1], in[0]);
-        break;
-    case PRIM_TYPE_QUADS:
-        for (uint32_t i = 0; i + 3 < in_count; i += 4) {
-            uint32_t v0 = in[i];
-            uint32_t v1 = in[i + 1];
-            uint32_t v2 = in[i + 2];
-            uint32_t v3 = in[i + 3];
-            if (polygon_mode == POLY_MODE_FILL) {
-                EMIT3(v0, v1, v3);
-                EMIT3(v1, v2, v3);
-            } else if (polygon_mode == POLY_MODE_LINE) {
-                EMIT2(v0, v1);
-                EMIT2(v1, v2);
-                EMIT2(v2, v3);
-                EMIT2(v3, v0);
-            } else {
-                EMIT4(v0, v1, v2, v3);
-            }
-        }
-        break;
-    case PRIM_TYPE_QUAD_STRIP:
-        for (uint32_t i = 0; i + 3 < in_count; i += 2) {
-            uint32_t v0 = in[i];
-            uint32_t v1 = in[i + 1];
-            uint32_t v2 = in[i + 2];
-            uint32_t v3 = in[i + 3];
-            if (polygon_mode == POLY_MODE_FILL) {
-                EMIT3(v0, v1, v3);
-                EMIT3(v0, v3, v2);
-            } else if (polygon_mode == POLY_MODE_LINE) {
-                EMIT2(v0, v1);
-                EMIT2(v1, v3);
-                EMIT2(v3, v2);
-                EMIT2(v2, v0);
-            } else {
-                EMIT4(v0, v1, v2, v3);
-            }
-        }
-        break;
-    case PRIM_TYPE_TRIANGLES: {
-        bool first_vertex = (pgraph_reg_r(pg, NV_PGRAPH_CONTROL_3) &
-                             NV_PGRAPH_CONTROL_3_PROVOKING_VERTEX) ==
-                            NV_PGRAPH_CONTROL_3_PROVOKING_VERTEX_FIRST;
-        if (first_vertex && polygon_mode == POLY_MODE_FILL) {
-            // Emulate provoking vertex = first (required by Xbox) on macOS by
-            // rotating the indices manually since Apple's Metal API lacks
-            // provoking vertex control.
-            for (uint32_t i = 0; i + 2 < in_count; i += 3) {
-                EMIT3(in[i + 1], in[i + 2], in[i]);
-            }
-        }
-        break;
-    }
-    default:
-        break;
-    }
-
-out:
-#undef EMIT4
-#undef EMIT3
-#undef EMIT2
-    return j;
+    return build_emulated_indices(pg, in, 0, in_count, out);
 }
 
 static void pipeline_cache_entry_init(Lru *lru, LruNode *node,
@@ -526,7 +576,16 @@ static bool pipeline_cache_entry_compare(Lru *lru, LruNode *node,
 /*
  * One file per driver: each rejects the other's blob (its header carries
  * the driver's pipelineCacheUUID), so a shared file would go cold at every
- * switch or fallback. MoltenVK keeps the name it always had.
+ * switch or fallback.
+ *
+ * MoltenVK on Apple moved from pipeline_cache.bin to
+ * pipeline_cache-moltenvk.bin when it left fast math (v0.16.7): it
+ * recompiles every library a loaded cache holds in vkCreatePipelineCache,
+ * before the guest boots, and the old file's libraries, compiled with
+ * fast math, all missed Metal's compiled-shader cache under safe math
+ * (about a minute for a 20 MB file). The new generators changed most of
+ * them anyway. The old file stays: older builds sharing the data folder
+ * (side by side, or a bench arm) keep their warm cache.
  */
 static char *get_pipeline_cache_path(PGRAPHVkState *r)
 {
@@ -534,6 +593,14 @@ static char *get_pipeline_cache_path(PGRAPHVkState *r)
 #ifdef __APPLE__
     if (r->driver_id == VK_DRIVER_ID_MESA_KOSMICKRISP) {
         return g_strdup_printf("%spipeline_cache-kosmickrisp.bin", base);
+    }
+    if (r->driver_id == VK_DRIVER_ID_MOLTENVK) {
+        /* One file per math mode too, for the same reason: 0 is safe
+         * math; 1, 2 and unset all compile our shaders fast. */
+        const char *fm = getenv("MVK_CONFIG_FAST_MATH_ENABLED");
+        bool fast = !fm || strcmp(fm, "0");
+        return g_strdup_printf("%spipeline_cache-moltenvk%s.bin", base,
+                               fast ? "-fastmath" : "");
     }
 #endif
     return g_strdup_printf("%spipeline_cache.bin", base);
@@ -1059,7 +1126,9 @@ static void init_render_pass_state(PGRAPHState *pg, RenderPassState *state)
                                            VK_FORMAT_UNDEFINED;
 }
 
-static VkRenderPass create_render_pass(PGRAPHVkState *r, RenderPassState *state)
+static VkRenderPass create_render_pass_ex(PGRAPHVkState *r,
+                                          RenderPassState *state,
+                                          uint8_t clear_mask)
 {
     NV2A_VK_DPRINTF("Creating render pass");
 
@@ -1074,7 +1143,9 @@ static VkRenderPass create_render_pass(PGRAPHVkState *r, RenderPassState *state)
         attachments[num_attachments] = (VkAttachmentDescription){
             .format = state->color_format,
             .samples = VK_SAMPLE_COUNT_1_BIT,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .loadOp = (clear_mask & RP_CLEAR_COLOR) ?
+                          VK_ATTACHMENT_LOAD_OP_CLEAR :
+                          VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
             .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
             .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -1092,9 +1163,13 @@ static VkRenderPass create_render_pass(PGRAPHVkState *r, RenderPassState *state)
         attachments[num_attachments] = (VkAttachmentDescription){
             .format = state->zeta_format,
             .samples = VK_SAMPLE_COUNT_1_BIT,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .loadOp = (clear_mask & RP_CLEAR_DEPTH) ?
+                          VK_ATTACHMENT_LOAD_OP_CLEAR :
+                          VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .stencilLoadOp = (clear_mask & RP_CLEAR_STENCIL) ?
+                                 VK_ATTACHMENT_LOAD_OP_CLEAR :
+                                 VK_ATTACHMENT_LOAD_OP_LOAD,
             .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
             .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -1157,9 +1232,53 @@ static VkRenderPass create_render_pass(PGRAPHVkState *r, RenderPassState *state)
     return render_pass;
 }
 
+static VkRenderPass create_render_pass(PGRAPHVkState *r, RenderPassState *state)
+{
+    return create_render_pass_ex(r, state, 0);
+}
+
+/*
+ * @base with the attachments in @clear_mask cleared at load: compatible
+ * with it (load ops don't take part in render pass compatibility), so its
+ * pipelines and framebuffers serve. Kept beside the base passes (destroyed
+ * with them) but out of render_pass_lookup. VK_NULL_HANDLE when @base is
+ * none of ours.
+ */
+static VkRenderPass get_clear_render_pass(PGRAPHVkState *r, VkRenderPass base,
+                                          uint8_t clear_mask)
+{
+    RenderPassState state;
+    bool found = false;
+    for (int i = 0; i < r->render_passes->len; i++) {
+        RenderPass *p = &g_array_index(r->render_passes, RenderPass, i);
+        if (!p->clear_mask && p->render_pass == base) {
+            state = p->state;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return VK_NULL_HANDLE;
+    }
+    for (int i = 0; i < r->render_passes->len; i++) {
+        RenderPass *p = &g_array_index(r->render_passes, RenderPass, i);
+        if (p->clear_mask == clear_mask &&
+            !memcmp(&p->state, &state, sizeof(state))) {
+            return p->render_pass;
+        }
+    }
+    RenderPass variant = {
+        .state = state,
+        .render_pass = create_render_pass_ex(r, &state, clear_mask),
+        .clear_mask = clear_mask,
+    };
+    g_array_append_vals(r->render_passes, &variant, 1);
+    return variant.render_pass;
+}
+
 static VkRenderPass add_new_render_pass(PGRAPHVkState *r, RenderPassState *state)
 {
-    RenderPass new_pass;
+    RenderPass new_pass = { 0 };
     memcpy(&new_pass.state, state, sizeof(*state));
     new_pass.render_pass = create_render_pass(r, state);
     g_array_append_vals(r->render_passes, &new_pass, 1);
@@ -1525,15 +1644,15 @@ static void pgraph_vk_get_raster_state(PGRAPHState *pg, RasterState *rs)
         nv2a_vk_bounds_check(cull_face < ARRAY_SIZE(pgraph_cull_face_vk_map));
         rs->cull_mode = pgraph_cull_face_vk_map[cull_face];
     }
-    uint32_t polygon_mode =
-        GET_MASK(setupraster, NV_PGRAPH_SETUPRASTER_FRONTFACEMODE);
-    rs->depth_bias_enable =
-        (polygon_mode == NV_PGRAPH_SETUPRASTER_FRONTFACEMODE_FILL &&
-         (setupraster & NV_PGRAPH_SETUPRASTER_POFFSETFILLENABLE)) ||
-        (polygon_mode == NV_PGRAPH_SETUPRASTER_FRONTFACEMODE_LINE &&
-         (setupraster & NV_PGRAPH_SETUPRASTER_POFFSETLINEENABLE)) ||
-        (polygon_mode == NV_PGRAPH_SETUPRASTER_FRONTFACEMODE_POINT &&
-         (setupraster & NV_PGRAPH_SETUPRASTER_POFFSETPOINTENABLE));
+    /*
+     * No rasterizer depth bias, as upstream: the fragment shader applies
+     * the polygon offset (depthOffset, depthFactor) in guest depth units,
+     * and a raw NV2A bias on top of it, scaled for the host's float depth
+     * buffer, offset every biased draw twice (nxdk Depth_Clamp: 22 of 40
+     * against upstream's 40). The field stays so the key layout and the
+     * prewarm manifests don't move.
+     */
+    rs->depth_bias_enable = VK_FALSE;
 
     uint32_t control_0 = pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0);
     if (control_0 & NV_PGRAPH_CONTROL_0_ZENABLE) {
@@ -1583,6 +1702,7 @@ static void pgraph_vk_get_raster_state(PGRAPHState *pg, RasterState *rs)
     if (control_0 & NV_PGRAPH_CONTROL_0_ALPHA_WRITE_ENABLE)
         rs->color_write_mask |= VK_COLOR_COMPONENT_A_BIT;
 
+    PGRAPHVkState *r = pg->vk_renderer_state;
     uint32_t blend = pgraph_reg_r(pg, NV_PGRAPH_BLEND);
     if (blend & NV_PGRAPH_BLEND_EN) {
         uint32_t sfactor = GET_MASK(blend, NV_PGRAPH_BLEND_SFACTOR);
@@ -1603,7 +1723,6 @@ static void pgraph_vk_get_raster_state(PGRAPHState *pg, RasterState *rs)
          * as the native format does. A colour binding change rebuilds
          * the key (render_pass_state_dirty).
          */
-        PGRAPHVkState *r = pg->vk_renderer_state;
         const SurfaceBinding *color = r->color_binding;
         if (color &&
             color->shape.color_format ==
@@ -1615,6 +1734,24 @@ static void pgraph_vk_get_raster_state(PGRAPHState *pg, RasterState *rs)
             rs->blend_dst_factor = blend_factor_dst_alpha_one(
                 (VkBlendFactor)rs->blend_dst_factor);
         }
+    }
+
+    /*
+     * The logic op replaces blending. Vulkan says blending is then off,
+     * but RADV keeps blending (upstream 59ea2b3ea5, nxdk_pgraph_tests
+     * Logic_op BlendPrecedence), so turn it off in the key too, with the
+     * fields it ignores zeroed. Only drivers with the logicOp feature get
+     * it: Metal has no logic ops, so MoltenVK draws as it always has.
+     */
+    if ((blend & NV_PGRAPH_BLEND_LOGICOP_ENABLE) && r->color_binding &&
+        r->enabled_physical_device_features.logicOp) {
+        uint32_t logic_op = GET_MASK(blend, NV_PGRAPH_BLEND_LOGICOP);
+        nv2a_vk_bounds_check(logic_op < ARRAY_SIZE(pgraph_blend_logicop_vk_map));
+        rs->logic_op = 1 + pgraph_blend_logicop_vk_map[logic_op];
+        rs->blend_enable = VK_FALSE;
+        rs->blend_src_factor = 0;
+        rs->blend_dst_factor = 0;
+        rs->blend_op = 0;
     }
 }
 
@@ -1783,8 +1920,9 @@ VkResult pgraph_vk_build_draw_pipeline(PGRAPHVkState *r, const PipelineKey *key,
 
     VkPipelineColorBlendStateCreateInfo color_blending = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .logicOpEnable = VK_FALSE,
-        .logicOp = VK_LOGIC_OP_COPY,
+        .logicOpEnable = rs->logic_op ? VK_TRUE : VK_FALSE,
+        .logicOp = rs->logic_op ? (VkLogicOp)(rs->logic_op - 1) :
+                                  VK_LOGIC_OP_COPY,
         .attachmentCount = color ? 1 : 0,
         .pAttachments = color ? &color_blend_attachment : NULL,
     };
@@ -2305,14 +2443,32 @@ static void begin_render_pass(PGRAPHState *pg)
 
     nv2a_vk_assert(r->framebuffer_index > 0);
 
+    /*
+     * A clear opening the pass over the whole render area: clear those
+     * attachments at load, saving the load of what the clear replaces
+     * (a full attachment read per pass on a tiled GPU). MoltenVK falls
+     * back to a load and a clear quad when the render area isn't the
+     * whole attachment.
+     */
+    VkRenderPass render_pass = r->render_pass;
+    r->pass_cleared = 0;
+    if (r->pass_clear_request) {
+        VkRenderPass v =
+            get_clear_render_pass(r, r->render_pass, r->pass_clear_request);
+        if (v != VK_NULL_HANDLE) {
+            render_pass = v;
+            r->pass_cleared = r->pass_clear_request;
+        }
+    }
+
     VkRenderPassBeginInfo render_pass_begin_info = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-        .renderPass = r->render_pass,
+        .renderPass = render_pass,
         .framebuffer = r->flight[r->current_flight].framebuffers[r->framebuffer_index - 1],
         .renderArea.extent.width = vp_width,
         .renderArea.extent.height = vp_height,
-        .clearValueCount = 0,
-        .pClearValues = NULL,
+        .clearValueCount = r->pass_cleared ? 2 : 0,
+        .pClearValues = r->pass_cleared ? r->pass_clear_values : NULL,
     };
     nsprof_event(NSPROF_EV_RENDERPASS);
     vkCmdBeginRenderPass(r->command_buffer, &render_pass_begin_info,
@@ -3127,7 +3283,6 @@ void pgraph_vk_clear_surface(NV2AState *d, uint32_t parameter)
     pgraph_vk_begin_debug_marker(r, r->command_buffer,
         RGBA_BLUE, "Clear %08" HWADDR_PRIx,
         binding->vram_addr);
-    begin_draw(pg);
 
     // FIXME: What does hardware do when min >= max?
     // FIXME: What does hardware do when min >= surface size?
@@ -3159,49 +3314,94 @@ void pgraph_vk_clear_surface(NV2AState *d, uint32_t parameter)
         .layerCount = 1,
     };
 
+    bool clear_color = write_color && r->color_binding && !rect_empty;
+    const bool clear_all_color_channels =
+        (parameter & NV097_CLEAR_SURFACE_COLOR) ==
+        (NV097_CLEAR_SURFACE_R | NV097_CLEAR_SURFACE_G |
+         NV097_CLEAR_SURFACE_B | NV097_CLEAR_SURFACE_A);
+    float color_value[4] = { 0 };
+    if (clear_color) {
+        pgraph_get_clear_color(pg, color_value);
+    }
+
+    bool clear_zeta = write_zeta && r->zeta_binding && !rect_empty;
+    bool color_by_draw = clear_color && !clear_all_color_channels;
+    int stencil_value = 0;
+    float depth_value = 1.0;
+    VkImageAspectFlags zeta_aspect = 0;
+    if (clear_zeta) {
+        pgraph_get_clear_depth_stencil_value(pg, &depth_value, &stencil_value);
+        if (parameter & NV097_CLEAR_SURFACE_Z) {
+            zeta_aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        }
+        if ((parameter & NV097_CLEAR_SURFACE_STENCIL) &&
+            (r->zeta_binding->host_fmt.aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+            zeta_aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        }
+        /* Stencil alone on a depth-only zeta clears nothing */
+        clear_zeta = zeta_aspect != 0;
+    }
+
+    /*
+     * Over the whole render area, a clear that opens the pass clears those
+     * attachments at load instead (begin_render_pass): the same values,
+     * without loading what they replace. An open pass keeps the clear in
+     * line (pass_cleared stays 0). A partial colour mask goes through the
+     * clear pipeline's draw, which also writes the zeta it clears (depth
+     * 0, stencil 0xff): that zeta stays in line, after the draw.
+     */
+    r->pass_clear_request = 0;
+    r->pass_cleared = 0;
+    if (!rect_empty && xmin == 0 && ymin == 0 &&
+        scissor_width == area_width && scissor_height == area_height) {
+        if (clear_color && clear_all_color_channels) {
+            r->pass_clear_request |= RP_CLEAR_COLOR;
+            memcpy(r->pass_clear_values[0].color.float32, color_value,
+                   sizeof(color_value));
+        }
+        if (clear_zeta && !color_by_draw) {
+            VkClearValue *v = &r->pass_clear_values[r->color_binding ? 1 : 0];
+            v->depthStencil.depth = depth_value;
+            v->depthStencil.stencil = stencil_value;
+            if (zeta_aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
+                r->pass_clear_request |= RP_CLEAR_DEPTH;
+            }
+            if (zeta_aspect & VK_IMAGE_ASPECT_STENCIL_BIT) {
+                r->pass_clear_request |= RP_CLEAR_STENCIL;
+            }
+        }
+    }
+    begin_draw(pg);
+    uint8_t cleared = r->pass_cleared;
+    r->pass_clear_request = 0;
+    if (cleared) {
+        nsprof_event(NSPROF_EV_CLEAR_AT_LOAD);
+    }
+
     int num_attachments = 0;
     VkClearAttachment attachments[2];
 
-    if (write_color && r->color_binding && !rect_empty) {
-        const bool clear_all_color_channels =
-            (parameter & NV097_CLEAR_SURFACE_COLOR) ==
-            (NV097_CLEAR_SURFACE_R | NV097_CLEAR_SURFACE_G |
-             NV097_CLEAR_SURFACE_B | NV097_CLEAR_SURFACE_A);
-
-        if (clear_all_color_channels) {
+    if (clear_color && !(cleared & RP_CLEAR_COLOR)) {
+        if (!color_by_draw) {
             attachments[num_attachments] = (VkClearAttachment){
                 .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                 .colorAttachment = 0,
             };
-            pgraph_get_clear_color(
-                pg, attachments[num_attachments].clearValue.color.float32);
+            memcpy(attachments[num_attachments].clearValue.color.float32,
+                   color_value, sizeof(color_value));
             num_attachments++;
         } else {
             /* Through r->dyn, so the next draw restores both */
-            float blend_constants[4];
-            pgraph_get_clear_color(pg, blend_constants);
             dyn_set_scissor(r, &clear_rect.rect);
-            dyn_set_blend_constants(r, blend_constants);
+            dyn_set_blend_constants(r, color_value);
             vkCmdDraw(r->command_buffer, 3, 1, 0, 0);
         }
     }
 
-    if (write_zeta && r->zeta_binding && !rect_empty) {
-        int stencil_value = 0;
-        float depth_value = 1.0;
-        pgraph_get_clear_depth_stencil_value(pg, &depth_value, &stencil_value);
-
-        VkImageAspectFlags aspect = 0;
-        if (parameter & NV097_CLEAR_SURFACE_Z) {
-            aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
-        }
-        if ((parameter & NV097_CLEAR_SURFACE_STENCIL) &&
-            (r->zeta_binding->host_fmt.aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) {
-            aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
-        }
-
+    if (clear_zeta &&
+        !(cleared & (RP_CLEAR_DEPTH | RP_CLEAR_STENCIL))) {
         attachments[num_attachments++] = (VkClearAttachment){
-            .aspectMask = aspect,
+            .aspectMask = zeta_aspect,
             .clearValue.depthStencil.depth = depth_value,
             .clearValue.depthStencil.stencil = stencil_value,
         };
